@@ -83,11 +83,10 @@ DOMAIN_HINT_BLACKLIST = {
 
 
 def _looks_like_forum(domain):
-    """访问域名首页，检查是否具备 Discuz 论坛特征（用于过滤外链/非论坛域名）"""
+    """访问域名首页,检查是否具备 Discuz 论坛特征(用于过滤外链/非论坛域名)"""
     try:
-        resp = requests.get(
-            f"https://{domain}/",
-            timeout=8, allow_redirects=True,
+        resp = _cf_request(
+            "GET", domain, f"https://{domain}/",
             headers={"User-Agent": get_common_headers()["User-Agent"]},
         )
         if resp.status_code != 200:
@@ -119,9 +118,8 @@ def discover_domains(seed_domains=None):
     fetched = False
     for domain in seed:
         try:
-            resp = requests.get(
-                f"https://{domain}/",
-                timeout=8, allow_redirects=True,
+            resp = _cf_request(
+                "GET", domain, f"https://{domain}/",
                 headers={"User-Agent": get_common_headers()["User-Agent"]},
             )
             if resp.status_code != 200:
@@ -635,6 +633,77 @@ def get_common_headers():
     }
 
 
+# ============ 全局 Session 池(自动过 Cloudflare cookie 挑战) ============
+#
+# 论坛开启了 Cloudflare cookie 挑战:首次请求返回 403 + Set-Cookie + JS 自重定向,
+# 同一 TCP 连接/Session 带上 cookie 重访即放行(实测二次访问必 200)。
+# 该挑战 cookie 绑定 Session 连接状态,无法跨独立 requests 调用复用,故为每个域名
+# 维护一个长连接 Session,所有请求经此池发出,遇 403 时在同一 Session 内重访。
+
+_domain_sessions = {}          # domain -> requests.Session
+_domain_cf_ready = set()       # 已通过挑战预热的域名
+
+
+def get_domain_session(domain, cookies=None):
+    """取域名的共享 Session;首次创建时合并用户 Cookie 并预热过 CF 挑战。
+
+    cookies: 用户会话 Cookie(dict)。每次调用都同步最新值(账号登录后 Cookie 会刷新)。
+    """
+    session = _domain_sessions.get(domain)
+    if session is None:
+        session = requests.Session()
+        session.headers.update(get_common_headers())
+        _domain_sessions[domain] = session
+
+    # 同步用户会话 Cookie(不覆盖 CF 下发的 server_session 等挑战 cookie)
+    if cookies:
+        for k, v in cookies.items():
+            session.cookies.set(k, v)
+
+    # 预热:首次使用时访问签到页触发并消化 CF 挑战(403→同 Session 重访 200)
+    if domain not in _domain_cf_ready:
+        _warmup_cf(domain, session)
+        _domain_cf_ready.add(domain)
+    return session
+
+
+def _warmup_cf(domain, session):
+    """在同一 Session 内访问签到页,遇 403 则重访一次消化 CF cookie 挑战"""
+    url = f"https://{domain}{SIGN_PAGE}"
+    for attempt in range(2):
+        try:
+            resp = session.get(url, timeout=15)
+            if resp.status_code == 403 and any(m in resp.text.lower() for m in CF_MARKERS):
+                log(f"CF cookie 挑战 ({domain}),同 Session 重访", "DEBUG")
+                continue
+            return resp
+        except requests.RequestException:
+            return None
+    return None
+
+
+def _cf_request(method, domain, url, cookies=None, **kwargs):
+    """经域名共享 Session 发请求;403 且疑似 CF 挑战时在 Session 内重试一次。
+
+    返回 requests.Response(失败时返回最后一次响应或抛出的异常由调用方处理)。
+    """
+    session = get_domain_session(domain, cookies)
+    for attempt in range(2):
+        try:
+            resp = session.request(method, url, timeout=15, **kwargs)
+            if resp.status_code == 403 and any(m in resp.text.lower() for m in CF_MARKERS):
+                log(f"请求遇 CF 挑战 ({domain}),重访: {url[:80]}", "DEBUG")
+                # 强制预热以消化挑战,再用同一 Session 重发
+                _warmup_cf(domain, session)
+                continue
+            return resp
+        except requests.RequestException:
+            if attempt == 0:
+                continue
+            raise
+    return resp
+
+
 def verify_cookie(domain, cookies):
     """
     验证 Cookie 是否有效（能正常访问签到页面）
@@ -642,7 +711,7 @@ def verify_cookie(domain, cookies):
     """
     url = f"https://{domain}{SIGN_PAGE}"
     try:
-        resp = requests.get(url, cookies=cookies, headers=get_common_headers(), timeout=15)
+        resp = _cf_request("GET", domain, url, cookies=cookies, headers=get_common_headers())
         if resp.status_code != 200:
             return False, f"HTTP {resp.status_code}"
 
@@ -675,8 +744,8 @@ def discuz_login(domain, username, password):
     import hashlib
     import html as _html
 
-    session = requests.Session()
-    session.headers.update(get_common_headers())
+    # 用共享 Session(已预热过 CF 挑战),登录态 cookie 直接落在该 Session
+    session = get_domain_session(domain)
 
     # 该模板的登录表单由 JS 弹窗动态加载(showWindow('login', href)),
     # 普通 GET 登录页只有触发按钮、无完整表单。优先请求弹窗路径:
@@ -873,7 +942,7 @@ def get_formhash(domain, cookies):
     """从签到页面获取 formhash"""
     url = f"https://{domain}{SIGN_PAGE}"
     try:
-        resp = requests.get(url, cookies=cookies, headers=get_common_headers(), timeout=15)
+        resp = _cf_request("GET", domain, url, cookies=cookies, headers=get_common_headers())
     except requests.RequestException as e:
         log(f"请求失败: {e}", "ERROR")
         return None
@@ -889,7 +958,7 @@ def get_formhash(domain, cookies):
 
     url2 = f"https://{domain}/plugin.php?id=k_misign:sign"
     try:
-        resp2 = requests.get(url2, cookies=cookies, headers=get_common_headers(), timeout=15)
+        resp2 = _cf_request("GET", domain, url2, cookies=cookies, headers=get_common_headers())
         if resp2.status_code == 200:
             match2 = re.search(pattern, resp2.text, re.IGNORECASE)
             if match2:
@@ -908,7 +977,7 @@ def get_sign_info(domain, cookies):
     """
     url = f"https://{domain}{SIGN_PAGE}"
     try:
-        resp = requests.get(url, cookies=cookies, headers=get_common_headers(), timeout=15)
+        resp = _cf_request("GET", domain, url, cookies=cookies, headers=get_common_headers())
     except requests.RequestException as e:
         log(f"获取签到信息失败: {e}", "ERROR")
         return None
@@ -948,8 +1017,8 @@ def do_sign(domain, cookies, formhash):
     )
 
     try:
-        resp = requests.get(
-            url, cookies=cookies, timeout=15,
+        resp = _cf_request(
+            "GET", domain, url, cookies=cookies,
             headers={
                 **get_common_headers(),
                 "Referer": f"https://{domain}/k_misign-sign.html",
@@ -1157,8 +1226,8 @@ def do_makeup_sign(domain, cookies, formhash, bid):
     }
 
     try:
-        resp = requests.post(
-            url, cookies=cookies, data=data, timeout=15,
+        resp = _cf_request(
+            "POST", domain, url, cookies=cookies, data=data,
             headers={
                 **get_common_headers(),
                 "Referer": f"https://{domain}/home.php?mod=magic&mid=k_misign:k_misign_bq&bid={bid}",
@@ -1207,7 +1276,7 @@ def find_bid_list(domain, cookies):
     """
     url = f"https://{domain}{SIGN_PAGE}"
     try:
-        resp = requests.get(url, cookies=cookies, headers=get_common_headers(), timeout=15)
+        resp = _cf_request("GET", domain, url, cookies=cookies, headers=get_common_headers())
     except requests.RequestException as e:
         log(f"签到页请求失败 ({domain}): {e}", "ERROR")
         return None

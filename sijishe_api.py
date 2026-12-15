@@ -103,6 +103,23 @@ def cmd_info():
     return {"success": True, "info": sign_info, "domain": domain}
 
 
+def _check_already_signed(domains, cookies):
+    """复核论坛真实签到状态:任一域名签到页显示"今日已签"即视为已成功。
+
+    用于"读不到 formhash"等失败早退前兜底:某些签到由访问签到页触发,
+    论坛已完成签到但响应被 CF 污染读不到 formhash,此时应以论坛状态为准。
+    """
+    with redirect_stdout(StringIO()):
+        for d in domains:
+            try:
+                info = get_sign_info(d, cookies)
+            except Exception:
+                continue
+            if info and info.get("already_signed"):
+                return d
+    return None
+
+
 def _finish_sign(cfg, report_lines, domains, final_state, final_result,
                  action_state=SIGN_STATE_FAILED, need_makeup=False,
                  early_error=""):
@@ -262,6 +279,16 @@ def cmd_sign():
                 domain, formhash = d, fh
                 break
     if not domain or not formhash:
+        # 兜底复核:论坛可能已由访问签到页触发签到,仅因 CF 污染读不到 formhash。
+        # 以论坛真实状态为准,已签则判定成功,避免"签到成功却报失败"。
+        signed_domain = _check_already_signed(domains, cookies)
+        if signed_domain:
+            report_lines.append(f"复核: {signed_domain} 签到页显示今日已签")
+            return _finish_sign(
+                cfg, report_lines, domains, SIGN_FINAL_SUCCESS,
+                "✅ 今日已签到（复核确认）",
+                action_state=SIGN_STATE_ALREADY,
+            )
         return _finish_sign(
             cfg, report_lines, domains, SIGN_FINAL_FAILED,
             "❌ 签到失败：无法获取 formhash（Cookie 可能已失效）",
@@ -292,6 +319,14 @@ def cmd_sign():
         domain = used_domain
         report_lines.append(f"切换域名: {domain}")
     if "无法获取 formhash" in sign_result:
+        signed_domain = _check_already_signed(domains, cookies)
+        if signed_domain:
+            report_lines.append(f"复核: {signed_domain} 签到页显示今日已签")
+            return _finish_sign(
+                cfg, report_lines, domains, SIGN_FINAL_SUCCESS,
+                "✅ 今日已签到（复核确认）",
+                action_state=SIGN_STATE_ALREADY,
+            )
         return _finish_sign(
             cfg, report_lines, domains, SIGN_FINAL_FAILED,
             f"❌ 签到失败：{sign_result}",
@@ -366,6 +401,15 @@ def cmd_sign():
     # 成功 = 签到成功(含 Cookie 兜底)且连续签到达成(无断签或断签已补)
     # 认证方式不影响结果:账号密码登录失败、Cookie 兜底签到成功同样是"签到成功"
     final_state, final_result, action_state = resolve_final_state(sign_result, need_makeup, makeup_ok)
+    # 最终兜底:以论坛真实状态为准。若判定失败但签到页显示今日已签,
+    # 说明签到动作实际已生效(响应可能被 CF 污染),改判成功,避免误报失败。
+    if final_state != SIGN_FINAL_SUCCESS:
+        signed_domain = _check_already_signed(domains, cookies)
+        if signed_domain:
+            report_lines.append(f"复核: {signed_domain} 签到页显示今日已签")
+            final_state = SIGN_FINAL_SUCCESS
+            final_result = "✅ 今日已签到（复核确认）"
+            action_state = SIGN_STATE_ALREADY
     return _finish_sign(
         cfg, report_lines, domains, final_state, final_result,
         action_state=action_state, need_makeup=need_makeup,
