@@ -30,8 +30,8 @@ from sijishe_sign import (
     load_last_sign_state, save_last_sign_state,
     load_sign_cache, save_sign_cache,
     beijing_now,
-    SIGN_STATE_SIGNED, SIGN_STATE_ALREADY,
-    SIGN_FINAL_SUCCESS,
+    SIGN_STATE_SIGNED, SIGN_STATE_ALREADY, SIGN_STATE_FAILED,
+    SIGN_FINAL_SUCCESS, SIGN_FINAL_FAILED,
     send_mail, sanitize_report_for_mail,
     SIGN_PAGE, SIGN_API, MAGIC_PAGE,
 )
@@ -103,6 +103,83 @@ def cmd_info():
     return {"success": True, "info": sign_info, "domain": domain}
 
 
+def _finish_sign(cfg, report_lines, domains, final_state, final_result,
+                 action_state=SIGN_STATE_FAILED, need_makeup=False,
+                 early_error=""):
+    """统一收尾:结论置顶→邮件(按最终状态+去重)→写缓存→返回完整字段。
+
+    正常签到与所有早退路径(认证失败/无域名/无 formhash 等)共用,
+    确保任何失败都会发告警邮件,且返回结构始终含 state/result/report。
+    """
+    if early_error:
+        report_lines.append(f"❌ 失败原因: {early_error}")
+    report_lines.append(f"完成时间: {beijing_now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    conclusion = final_result
+    report_lines.insert(0, conclusion + "\n")
+    report_content = "\n".join(report_lines)
+
+    # 保存本次动作状态(env 模式下不落盘)
+    with redirect_stdout(StringIO()):
+        save_last_sign_state(action_state)
+
+    # ---------- 邮件通知 ----------
+    # 成功(success):发签到成功报告;失败(break/failed):发告警邮件
+    # 去重规则:
+    #   - 成功但本次无实际动作(纯重复触发 ALREADY 且无补签)且当日缓存已成功 → 不发
+    #   - 失败且当日缓存已是成功 → 不发(与"失败不覆盖当日成功缓存"一致,避免误报)
+    today = beijing_now().strftime("%Y-%m-%d")
+    cache = load_sign_cache()
+    cache_success_today = bool(cache and cache.get("date") == today and cache.get("state") == SIGN_FINAL_SUCCESS)
+    acted = action_state == SIGN_STATE_SIGNED or (action_state == SIGN_STATE_ALREADY and need_makeup)
+    email_cfg = cfg.get("email", {}) or {}
+    mail_configured = bool(email_cfg.get("sender") and email_cfg.get("password") and email_cfg.get("receivers"))
+    mail_note = ""
+    if final_state == SIGN_FINAL_SUCCESS:
+        if acted or not cache_success_today:
+            if not mail_configured:
+                mail_note = "邮件通知: 未配置 SMTP，已跳过"
+            else:
+                with redirect_stdout(StringIO()):
+                    mail_ok = send_mail(
+                        cfg,
+                        f"每日签到 - {beijing_now().strftime('%m/%d')}",
+                        sanitize_report_for_mail(report_content),
+                    )
+                mail_note = "邮件通知: 已发送" if mail_ok else "邮件通知: 发送失败（请检查 SMTP 配置/授权码/网络）"
+        else:
+            mail_note = "邮件通知: 重复触发且当日已成功，未发送"
+    else:
+        if cache_success_today:
+            mail_note = "邮件通知: 当日已签到成功，失败不打扰"
+        else:
+            if not mail_configured:
+                mail_note = "邮件通知(告警): 未配置 SMTP，已跳过（签到失败，请及时处理）"
+            else:
+                with redirect_stdout(StringIO()):
+                    mail_ok = send_mail(
+                        cfg,
+                        f"签到失败告警 - {beijing_now().strftime('%m/%d')}",
+                        sanitize_report_for_mail(report_content),
+                    )
+                mail_note = "邮件通知(告警): 已发送" if mail_ok else "邮件通知(告警): 发送失败（请检查 SMTP 配置）"
+    report_lines.append(mail_note)
+    report_lines.append(f"结果: {final_result}")
+    report_content = "\n".join(report_lines)
+
+    # 当日签到结果写入缓存(成功覆盖失败,失败不覆盖当日成功记录)
+    with redirect_stdout(StringIO()):
+        save_sign_cache(final_state, final_result, report_content, domains)
+
+    return {
+        "success": final_state == SIGN_FINAL_SUCCESS,
+        "state": final_state,
+        "result": final_result,
+        "report": report_content,
+        "domains": domains,
+    }
+
+
 def cmd_sign():
     """执行签到:env 模式下单次调用完成 账号认证→域名探寻→签到→补签→邮件,全程内存内"""
     with redirect_stdout(StringIO()):
@@ -133,7 +210,11 @@ def cmd_sign():
             else:
                 auth_fallback_reason = "账号密码登录失败: 无可用域名"
     if not cookie_str:
-        return {"success": False, "error": "未配置账号密码或 Cookie", "domains": []}
+        return _finish_sign(
+            cfg, report_lines, [], SIGN_FINAL_FAILED,
+            "❌ 签到失败：未配置账号密码或 Cookie",
+            early_error="未配置账号密码或 Cookie",
+        )
     if auth_source == "未认证":
         auth_source = "存量 Cookie"
     report_lines.append(f"认证方式: {auth_source}")
@@ -148,7 +229,11 @@ def cmd_sign():
         seed = cfg.get("domains") or None
         domains = discover_domains(seed_domains=seed)
     if not domains:
-        return {"success": False, "error": "未配置 SJS_DOMAINS 或所有域名均不可达", "domains": []}
+        return _finish_sign(
+            cfg, report_lines, [], SIGN_FINAL_FAILED,
+            "❌ 签到失败：未配置 SJS_DOMAINS 或所有域名均不可达",
+            early_error="未配置 SJS_DOMAINS 或所有域名均不可达",
+        )
 
     # ---------- 3. 在可用域名中选取能获取 formhash 的域名 ----------
     with redirect_stdout(StringIO()):
@@ -160,12 +245,11 @@ def cmd_sign():
                 domain, formhash = d, fh
                 break
     if not domain or not formhash:
-        return {
-            "success": False,
-            "error": "无法获取 formhash",
-            "report": "\n".join(report_lines),
-            "domains": domains,
-        }
+        return _finish_sign(
+            cfg, report_lines, domains, SIGN_FINAL_FAILED,
+            "❌ 签到失败：无法获取 formhash（Cookie 可能已失效）",
+            early_error="无法获取 formhash（Cookie 可能已失效）",
+        )
     report_lines.append(f"域名: {domain}")
     report_lines.append(f"formhash: {formhash}")
     
@@ -191,12 +275,11 @@ def cmd_sign():
         domain = used_domain
         report_lines.append(f"切换域名: {domain}")
     if "无法获取 formhash" in sign_result:
-        return {
-            "success": False,
-            "error": sign_result,
-            "report": "\n".join(report_lines),
-            "domains": domains,
-        }
+        return _finish_sign(
+            cfg, report_lines, domains, SIGN_FINAL_FAILED,
+            f"❌ 签到失败：{sign_result}",
+            early_error=sign_result,
+        )
 
     # 第二步：获取签到后的最新信息，判断是否断签
     need_makeup = False
@@ -262,77 +345,14 @@ def cmd_sign():
         lxt_after = int(final_info.get("lxtdays", 0)) if final_info else 0
         makeup_ok = lx_after > 1 or lxt_after <= 1
 
-    report_lines.append(f"完成时间: {beijing_now().strftime('%Y-%m-%d %H:%M:%S')}")
-
     # ---------- 最终状态判定 ----------
     # 成功 = 签到成功(含 Cookie 兜底)且连续签到达成(无断签或断签已补)
     # 认证方式不影响结果:账号密码登录失败、Cookie 兜底签到成功同样是"签到成功"
-    final_state, conclusion, action_state = resolve_final_state(sign_result, need_makeup, makeup_ok)
-    final_result = conclusion
-
-    # 结论先行:插入报告首行,让邮件/控制台第一眼看到是否成功
-    report_lines.insert(0, conclusion + "\n")
-    report_content = "\n".join(report_lines)
-
-    # 保存本次动作状态(env 模式下不落盘)
-    with redirect_stdout(StringIO()):
-        save_last_sign_state(action_state)
-
-    # ---------- 邮件通知 ----------
-    # 成功(success):发签到成功报告;失败(break/failed):发告警邮件
-    # 去重规则:
-    #   - 成功但本次无实际动作(纯重复触发 ALREADY 且无补签)且当日缓存已成功 → 不发
-    #   - 失败且当日缓存已是成功 → 不发(与"失败不覆盖当日成功缓存"一致,避免误报)
-    today = beijing_now().strftime("%Y-%m-%d")
-    cache = load_sign_cache()
-    cache_success_today = bool(cache and cache.get("date") == today and cache.get("state") == SIGN_FINAL_SUCCESS)
-    acted = action_state == SIGN_STATE_SIGNED or (action_state == SIGN_STATE_ALREADY and need_makeup)
-    email_cfg = cfg.get("email", {}) or {}
-    mail_configured = bool(email_cfg.get("sender") and email_cfg.get("password") and email_cfg.get("receivers"))
-    mail_note = ""
-    if final_state == SIGN_FINAL_SUCCESS:
-        if acted or not cache_success_today:
-            if not mail_configured:
-                mail_note = "邮件通知: 未配置 SMTP，已跳过"
-            else:
-                with redirect_stdout(StringIO()):
-                    mail_ok = send_mail(
-                        cfg,
-                        f"每日签到 - {beijing_now().strftime('%m/%d')}",
-                        sanitize_report_for_mail(report_content),
-                    )
-                mail_note = "邮件通知: 已发送" if mail_ok else "邮件通知: 发送失败（请检查 SMTP 配置/授权码/网络）"
-        else:
-            mail_note = "邮件通知: 重复触发且当日已成功，未发送"
-    else:
-        if cache_success_today:
-            mail_note = "邮件通知: 当日已签到成功，失败不打扰"
-        else:
-            if not mail_configured:
-                mail_note = "邮件通知(告警): 未配置 SMTP，已跳过（签到失败，请及时处理）"
-            else:
-                with redirect_stdout(StringIO()):
-                    mail_ok = send_mail(
-                        cfg,
-                        f"签到失败告警 - {beijing_now().strftime('%m/%d')}",
-                        sanitize_report_for_mail(report_content),
-                    )
-                mail_note = "邮件通知(告警): 已发送" if mail_ok else "邮件通知(告警): 发送失败（请检查 SMTP 配置）"
-    report_lines.append(mail_note)
-    report_lines.append(f"结果: {final_result}")
-    report_content = "\n".join(report_lines)
-
-    # 当日签到结果写入缓存(成功覆盖失败,失败不覆盖当日成功记录)
-    with redirect_stdout(StringIO()):
-        save_sign_cache(final_state, final_result, report_content, domains)
-
-    return {
-        "success": final_state == SIGN_FINAL_SUCCESS,
-        "state": final_state,
-        "result": final_result,
-        "report": report_content,
-        "domains": domains,
-    }
+    final_state, final_result, action_state = resolve_final_state(sign_result, need_makeup, makeup_ok)
+    return _finish_sign(
+        cfg, report_lines, domains, final_state, final_result,
+        action_state=action_state, need_makeup=need_makeup,
+    )
 
 
 def cmd_send_cached_mail():
