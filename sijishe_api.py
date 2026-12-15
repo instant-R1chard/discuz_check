@@ -181,7 +181,7 @@ def _finish_sign(cfg, report_lines, domains, final_state, final_result,
 
 
 def cmd_sign():
-    """执行签到:env 模式下单次调用完成 账号认证→域名探寻→签到→补签→邮件,全程内存内"""
+    """执行签到:env 模式下单次调用完成 域名探寻→认证(Cookie优先/账号密码兜底)→签到→补签→邮件,全程内存内"""
     with redirect_stdout(StringIO()):
         cfg = load_config()
         cfg = ensure_config(cfg)
@@ -190,41 +190,8 @@ def cmd_sign():
     report_lines.append(f"每日签到报告")
     report_lines.append(f"时间: {now}")
 
-    # ---------- 1. 认证:账号密码优先登录,失败回退存量 Cookie ----------
-    auth_source = "未认证"
-    auth_fallback_reason = ""
-    with redirect_stdout(StringIO()):
-        account = cfg.get("account", {}) or {}
-        cookie_str = cfg.get("cookie", "")
-        if account.get("username") and account.get("password"):
-            login_domains = cfg.get("domains") or load_domains_from_config()
-            # 依次尝试多个域名登录(内部含网络重试):首个被 Cloudflare 拦截/失败时继续尝试下一个
-            new_cookie, login_errors = login_with_account(cfg, login_domains)
-            if new_cookie:
-                cookie_str = new_cookie
-                cfg["cookie"] = new_cookie  # env 模式不落盘,仅内存
-                auth_source = f"账号密码 ({account['username']})"
-            elif login_errors:
-                # 摘要化:只保留"域名+失败类型",原始异常文本仅留在控制台日志
-                auth_fallback_reason = "账号密码登录失败: " + summarize_login_failures(login_errors)
-            else:
-                auth_fallback_reason = "账号密码登录失败: 无可用域名"
-    if not cookie_str:
-        return _finish_sign(
-            cfg, report_lines, [], SIGN_FINAL_FAILED,
-            "❌ 签到失败：未配置账号密码或 Cookie",
-            early_error="未配置账号密码或 Cookie",
-        )
-    if auth_source == "未认证":
-        auth_source = "存量 Cookie"
-    report_lines.append(f"认证方式: {auth_source}")
-    if auth_fallback_reason:
-        report_lines.append(f"认证回退原因: {auth_fallback_reason}")
-
-    with redirect_stdout(StringIO()):
-        cookies = parse_cookie(cookie_str)
-
-    # ---------- 2. 域名自动探寻(内存内,基于 env 种子合并) ----------
+    # ---------- 1. 域名自动探寻(内存内,基于 env 种子合并) ----------
+    # 必须先于认证:账号密码兜底登录要用更新后的可用域名列表,否则会用失效的旧种子域名
     with redirect_stdout(StringIO()):
         seed = cfg.get("domains") or None
         domains = discover_domains(seed_domains=seed)
@@ -234,6 +201,56 @@ def cmd_sign():
             "❌ 签到失败：未配置 SJS_DOMAINS 或所有域名均不可达",
             early_error="未配置 SJS_DOMAINS 或所有域名均不可达",
         )
+
+    # ---------- 2. 认证:存量 Cookie 优先,失效则 fallback 账号密码登录(使用更新后的域名列表) ----------
+    auth_source = "未认证"
+    auth_fallback_reason = ""
+    with redirect_stdout(StringIO()):
+        account = cfg.get("account", {}) or {}
+        cookie_str = cfg.get("cookie", "")
+
+        # 存量 Cookie 优先:用签到页的登录态字段判断有效性,而非公开的 formhash
+        cookie_valid = False
+        if cookie_str:
+            cookie_cookies = parse_cookie(cookie_str)
+            for d in domains:
+                info = get_sign_info(d, cookie_cookies)
+                if info and (info.get("username") or info.get("qiandaobtnnum")):
+                    cookie_valid = True
+                    break
+
+        if cookie_valid:
+            auth_source = "存量 Cookie"
+        else:
+            cookie_hint = "存量 Cookie 失效，" if cookie_str else ""
+            if account.get("username") and account.get("password"):
+                # Cookie 无效:fallback 账号密码,在更新后的可用域名中依次尝试
+                new_cookie, login_errors = login_with_account(cfg, domains)
+                if new_cookie:
+                    cookie_str = new_cookie
+                    cfg["cookie"] = new_cookie  # env 模式不落盘,仅内存
+                    auth_source = f"账号密码 ({account['username']})"
+                elif login_errors:
+                    # 摘要化:只保留"域名+失败类型",原始异常文本仅留在控制台日志
+                    auth_fallback_reason = cookie_hint + "账号密码登录失败: " + summarize_login_failures(login_errors)
+                else:
+                    auth_fallback_reason = cookie_hint + "账号密码登录失败: 无可用域名"
+            elif cookie_str:
+                # 无账号密码兜底:保留存量 Cookie 继续尝试(retry_sign 内仍可能触发登录)
+                auth_source = "存量 Cookie（可能已失效）"
+                auth_fallback_reason = cookie_hint + "未配置账号密码，无法兜底登录"
+    if not cookie_str:
+        return _finish_sign(
+            cfg, report_lines, domains, SIGN_FINAL_FAILED,
+            "❌ 签到失败：无可用 Cookie 且账号密码登录失败",
+            early_error="无可用 Cookie 且账号密码登录失败",
+        )
+    report_lines.append(f"认证方式: {auth_source}")
+    if auth_fallback_reason:
+        report_lines.append(f"认证回退原因: {auth_fallback_reason}")
+
+    with redirect_stdout(StringIO()):
+        cookies = parse_cookie(cookie_str)
 
     # ---------- 3. 在可用域名中选取能获取 formhash 的域名 ----------
     with redirect_stdout(StringIO()):
