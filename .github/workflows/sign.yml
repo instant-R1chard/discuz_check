@@ -102,7 +102,9 @@ jobs:
         if: (inputs.mode == '' || inputs.mode == 'sign') && steps.already.outputs.done != 'yes'
         id: sign
         run: |
-          python sijishe_api.py sign > /tmp/sign_result.json
+          # 签到失败时 python 返回非零(邮件已发出)。先吞掉退出码,保证 JSON 报告与 domains 正常输出,
+          # 再由本步骤末尾显式失败,让 CI 如实反映签到结果。
+          python sijishe_api.py sign > /tmp/sign_result.json || true
           python - <<'EOF'
           import json
           d = json.load(open('/tmp/sign_result.json', encoding='utf-8'))
@@ -112,6 +114,11 @@ jobs:
           print("----")
           EOF
           echo "domains=$(python -c "import json;print(','.join(json.load(open('/tmp/sign_result.json')).get('domains', [])))")" >> "$GITHUB_OUTPUT"
+          python - <<'EOF'
+          import json, sys
+          d = json.load(open('/tmp/sign_result.json', encoding='utf-8'))
+          sys.exit(0 if d.get('success') else 1)
+          EOF
 
       # 将本次签到结果写入 docs/sign_records.md 并 commit 回仓库:
       # 既保留格式化的历史签到记录(可在仓库直接查看),又让每次运行产生真实 commit,

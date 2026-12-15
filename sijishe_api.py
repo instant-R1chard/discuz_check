@@ -537,3 +537,8 @@ if __name__ == "__main__":
         result = {"success": False, "error": str(e), "traceback": traceback.format_exc()}
     
     print(json.dumps(result, ensure_ascii=False, default=str, indent=2))
+
+    # sign 命令按签到最终结果返回退出码:失败非零,让 CI 显示失败;
+    # 邮件/缓存/报告均已在 cmd_sign 内完成,退出码不影响通知。
+    if command == "sign" and not result.get("success"):
+        sys.exit(1)
