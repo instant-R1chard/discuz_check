@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '运行模式: sign=执行签到并发送邮件(默认); send_mail=仅用当日缓存签到结果发送邮件(调试,不执行签到)'
+        description: 'sign=并行执行所有插件并发送一封汇总邮件(默认); send_mail=仅用缓存报告发送汇总邮件(调试)'
         required: false
         default: sign
         type: choice
@@ -18,22 +18,24 @@ on:
           - sign
           - send_mail
 
-# 多段触发串行执行,避免并发写 sijishe_cache.json / docs/sign_records.md
+# 多段触发串行执行,避免并发写 docs/sign_records.md / 缓存
 concurrency:
   group: daily-sign
   cancel-in-progress: false
 
 permissions:
-  # keepalive-workflow 需要推空提交；写回 SJS_DOMAINS Variable 需要 actions: write
   contents: write
   actions: write
 
-# job 级环境变量:Secrets / Variables 直接注入进程,
-# 脚本在 env 模式下读取 SJS_* 构建配置,全程内存内完成,不生成任何文件
+# job 级环境变量:Secrets / Variables 直接注入进程,插件按需读取
 env:
+  SIGN_DISABLE_MAIL: 'true'   # 禁用单插件邮件,由 summary job 统一发一封汇总邮件
+  SIGN_PLUGINS: ${{ vars.SIGN_PLUGINS }}
+  # SJS 插件
   SJS_USERNAME: ${{ secrets.SJS_USERNAME }}
   SJS_PASSWORD: ${{ secrets.SJS_PASSWORD }}
   SJS_COOKIE: ${{ secrets.SJS_COOKIE }}
+  SJS_GH_TOKEN: ${{ secrets.SJS_GH_TOKEN }}
   SJS_SMTP_HOST: ${{ secrets.SJS_SMTP_HOST }}
   SJS_SMTP_PORT: ${{ secrets.SJS_SMTP_PORT }}
   SJS_SMTP_SSL: ${{ secrets.SJS_SMTP_SSL }}
@@ -41,18 +43,65 @@ env:
   SJS_SMTP_PASSWORD: ${{ secrets.SJS_SMTP_PASSWORD }}
   SJS_SMTP_RECEIVERS: ${{ secrets.SJS_SMTP_RECEIVERS }}
   SJS_DOMAINS: ${{ vars.SJS_DOMAINS }}
+  SJS_AUTO_BUY_MAKEUP_CARD: ${{ vars.SJS_AUTO_BUY_MAKEUP_CARD }}
+  SJS_MAX_BUY_MAKEUP_CARDS: ${{ vars.SJS_MAX_BUY_MAKEUP_CARDS }}
+  # Heybox 插件
+  HEYBOX_CK: ${{ secrets.HEYBOX_CK }}
+  HEYBOX_MODE: ${{ vars.HEYBOX_MODE }}
+  HEYBOX_HKEY_API: ${{ vars.HEYBOX_HKEY_API }}
 
 jobs:
+  # 动态发现 plugins/ 下所有插件,可用 SIGN_PLUGINS Variable 过滤
+  discover:
+    name: 发现插件
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      plugins: ${{ steps.list.outputs.plugins }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+      - name: 列出待执行插件
+        id: list
+        run: |
+          python - <<'EOF'
+          import json, os, sys
+          sys.path.insert(0, '.')
+          from core.plugin import load_plugins
+
+          all_ids = sorted(load_plugins())
+          configured = os.environ.get('SIGN_PLUGINS', '').strip()
+          selected = ([p.strip() for p in configured.split(',') if p.strip()] if configured else all_ids)
+          selected = [p for p in selected if p in all_ids]
+          print(f"可用插件: {all_ids} | 本次执行: {selected}")
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write('plugins=' + json.dumps(selected) + '\n')
+          EOF
+
+  # 每个插件独立 job 并行执行;fail-fast:false 保证任一失败不阻塞其他插件
   sign:
-    name: 每日签到
+    name: 签到 (${{ matrix.plugin }})
+    needs: discover
+    if: needs.discover.outputs.plugins != '[]' && (inputs.mode == '' || inputs.mode == 'sign')
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJson(needs.discover.outputs.plugins) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-
+    env:
+      SIGN_PLUGIN: ${{ matrix.plugin }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      # 防 60 天不活跃停用:由下方"写回签到活动记录到仓库"步骤每次产生真实 commit 实现
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
@@ -62,88 +111,135 @@ jobs:
       - name: 安装依赖
         run: pip install -r requirements.txt
 
-      # 恢复签到结果缓存:供 send_mail 调试使用,也是"当日已成功则跳过"的判据
-      - name: 恢复签到结果缓存
+      - name: 恢复插件签到结果缓存
         uses: actions/cache/restore@v4
         with:
           path: sijishe_cache.json
-          key: sign-cache-${{ github.run_id }}
+          key: sign-cache-${{ matrix.plugin }}-${{ github.run_id }}
           restore-keys: |
-            sign-cache-
+            sign-cache-${{ matrix.plugin }}-
 
-      # 当日已成功则跳过后续签到(缓存 date 为今天且 state=success)。
-      # 仅对定时触发生效;手动 workflow_dispatch 仍强制执行。send_mail 调试模式不受影响。
-      - name: 检查当日是否已签到成功
-        if: github.event_name == 'schedule' && (inputs.mode == '' || inputs.mode == 'sign')
+      - name: 检查本插件当日是否已签到成功
+        if: github.event_name == 'schedule'
         id: already
         run: |
           python - <<'EOF'
-          import json
+          import json, os
           from pathlib import Path
           from datetime import datetime, timezone, timedelta
 
           today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+          plugin = os.environ['SIGN_PLUGIN']
           cache_path = Path('sijishe_cache.json')
           done = False
           if cache_path.exists():
               try:
                   cache = json.loads(cache_path.read_text(encoding='utf-8'))
-                  done = cache.get('date') == today and cache.get('state') == 'success'
+                  done = (cache.get('date') == today and cache.get('state') == 'success'
+                          and (cache.get('plugin') or 'sijishe') == plugin)
               except (ValueError, OSError):
                   pass
-          print(f"当日已成功: {done}")
+          print(f"{plugin} 当日已成功: {done}")
           with open('/tmp/already_signed', 'w') as f:
               f.write('yes' if done else 'no')
           EOF
           echo "done=$(cat /tmp/already_signed)" >> "$GITHUB_OUTPUT"
 
-      # ===== 模式:sign(默认)= 执行签到 =====
       - name: 执行签到
-        if: (inputs.mode == '' || inputs.mode == 'sign') && steps.already.outputs.done != 'yes'
-        id: sign
+        if: steps.already.outputs.done != 'yes'
         run: |
-          # 签到失败时 python 返回非零(邮件已发出)。先吞掉退出码,保证 JSON 报告与 domains 正常输出,
-          # 再由本步骤末尾显式失败,让 CI 如实反映签到结果。
-          python sijishe_api.py sign > /tmp/sign_result.json || true
+          mkdir -p reports
+          # 插件签到失败时吞掉退出码,保证报告产物与汇总邮件正常产出;
+          # 本 job 末尾再显式失败,仅影响自身,不阻塞其他 matrix job
+          python sign_api.py sign > /tmp/sign_result.json || true
           python - <<'EOF'
-          import json
+          import json, os, sys
+          pid = os.environ['SIGN_PLUGIN']
           d = json.load(open('/tmp/sign_result.json', encoding='utf-8'))
+          d['plugin'] = pid
+          d['skipped'] = False
+          with open(f"reports/report-{pid}.json", 'w', encoding='utf-8') as f:
+              json.dump(d, f, ensure_ascii=False, indent=2)
           print(f"状态: {d.get('state')} | {d.get('result')}")
           print("----")
           print(d.get('report', ''))
-          print("----")
-          EOF
-          echo "domains=$(python -c "import json;print(','.join(json.load(open('/tmp/sign_result.json')).get('domains', [])))")" >> "$GITHUB_OUTPUT"
-          python - <<'EOF'
-          import json, sys
-          d = json.load(open('/tmp/sign_result.json', encoding='utf-8'))
           sys.exit(0 if d.get('success') else 1)
           EOF
 
-      # 将本次签到结果写入 docs/sign_records.md 并 commit 回仓库:
-      # 既保留格式化的历史签到记录(可在仓库直接查看),又让每次运行产生真实 commit,
-      # 避免"60 天无 commit 被 GitHub 停用 scheduled workflow"
-      - name: 写回签到活动记录到仓库
-        if: always() && (inputs.mode == '' || inputs.mode == 'sign') && steps.sign.outcome != 'skipped'
+      - name: 写入跳过结果
+        if: steps.already.outputs.done == 'yes'
         run: |
+          mkdir -p reports
           python - <<'EOF'
           import json, os
+          pid = os.environ['SIGN_PLUGIN']
+          d = {
+              "plugin": pid,
+              "success": True,
+              "state": "success",
+              "result": "✅ 当日已签到成功（缓存命中，跳过）",
+              "report": f"{pid}: 当日已签到成功，跳过重复执行",
+              "skipped": True,
+          }
+          with open(f"reports/report-{pid}.json", 'w', encoding='utf-8') as f:
+              json.dump(d, f, ensure_ascii=False, indent=2)
+          EOF
+
+      - name: 上传插件报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sign-report-${{ matrix.plugin }}
+          path: reports/report-${{ matrix.plugin }}.json
+          if-no-files-found: ignore
+
+      - name: 保存插件缓存
+        if: always() && hashFiles('sijishe_cache.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: sijishe_cache.json
+          key: sign-cache-${{ matrix.plugin }}-${{ github.run_id }}
+
+  # 汇总所有插件结果,只发一封邮件,并集中写回仓库记录(避免并行写冲突)
+  summary:
+    name: 汇总邮件与记录
+    needs: [discover, sign]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 下载各插件报告
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sign-report-*
+          merge-multiple: true
+          path: reports
+          if-no-files-found: ignore
+
+      - name: 发送汇总邮件(每个工作流一封)
+        run: python sign_api.py send_summary_mail
+
+      - name: 写回签到活动记录到仓库
+        run: |
+          python - <<'EOF'
+          import json
           from pathlib import Path
-
-          result_path = Path('/tmp/sign_result.json')
-          record_path = Path('docs/sign_records.md')
-          if not result_path.exists():
-              print("::warning::未找到签到结果 JSON,跳过记录写回")
-              raise SystemExit(0)
-
-          d = json.loads(result_path.read_text(encoding='utf-8'))
-          state = d.get('state', 'failed')
-          result = (d.get('result', '') or '').replace('|', '\\|').replace('\n', ' ')
-          domains = d.get('domains', []) or []
-          icon = {'success': '✅', 'break': '⚠️', 'failed': '❌'}.get(state, '❓')
-          state_label = {'success': '成功', 'break': '断签', 'failed': '失败'}.get(state, state)
-          # 记录时间:按北京时间生成
           from datetime import datetime, timezone, timedelta
+
+          report_dir = Path('reports')
+          record_path = Path('docs/sign_records.md')
           ts = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')
 
           header = [
@@ -154,22 +250,31 @@ jobs:
               '| 时间(UTC+8) | 状态 | 结果 | 域名数 |',
               '|---|---|---|---|',
           ]
-          lines = header[:]
+          data_rows = []
           if record_path.exists():
-              old = record_path.read_text(encoding='utf-8').splitlines()
-              # 复用旧表头之前的标题,仅提取表格数据行(以 | 开头且非表头分隔)
-              for line in old:
+              for line in record_path.read_text(encoding='utf-8').splitlines():
                   s = line.strip()
                   if s.startswith('|') and not s.startswith('|---') and not s.startswith('| 时间'):
-                      lines.append(s)
-          lines.append(f'| {ts} | {icon} {state_label} | {result} | {len(domains)} |')
-          # 裁剪到最近 100 条数据行
-          data_rows = lines[len(header):]
-          if len(data_rows) > 100:
-              data_rows = data_rows[-100:]
+                      data_rows.append(s)
+
+          if report_dir.exists():
+              for path in sorted(report_dir.glob('report-*.json')):
+                  try:
+                      d = json.loads(path.read_text(encoding='utf-8'))
+                  except (ValueError, OSError):
+                      continue
+                  pid = d.get('plugin') or path.stem.replace('report-', '')
+                  state = d.get('state', 'failed')
+                  result = (d.get('result', '') or '').replace('|', '\\|').replace('\n', ' ')
+                  icon = {'success': '✅', 'break': '⚠️', 'failed': '❌'}.get(state, '❓')
+                  state_label = {'success': '成功', 'break': '断签', 'failed': '失败'}.get(state, state)
+                  domains = d.get('domains', []) or []
+                  data_rows.append(f'| {ts} | {icon} {state_label} | [{pid}] {result} | {len(domains)} |')
+
+          data_rows = data_rows[-100:]
           record_path.parent.mkdir(parents=True, exist_ok=True)
           record_path.write_text('\n'.join(header + data_rows) + '\n', encoding='utf-8')
-          print(f"已写入签到记录: {ts} {state_label}")
+          print(f"已写入签到记录: {ts} 共 {len(list(report_dir.glob('report-*.json'))) if report_dir.exists() else 0} 条")
           EOF
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -181,24 +286,32 @@ jobs:
             git push
           fi
 
-      # 将本次探寻到的域名列表写回仓库 Variable SJS_DOMAINS,供下次运行作为种子
-      # 变量不存在时自动创建;写回失败不阻断签到结果,仅告警
-      # 注意:公开仓库中 GITHUB_TOKEN 无法写 repository variables,
-      #   需在仓库 Settings → Secrets 配置 SJS_GH_TOKEN(fine-grained PAT,权限: Actions Read and write);
-      #   未配置则跳过写回(不影响签到,仅域名列表不会自动更新)
+      # 仅 SJS 插件需要将探寻到的域名列表写回 Variable SJS_DOMAINS
       - name: 同步域名列表到仓库 Variable
-        if: always() && steps.sign.outputs.domains != ''
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.SJS_GH_TOKEN || secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          SJS_DOMAINS_NEW: ${{ steps.sign.outputs.domains }}
         run: |
           python - <<'EOF'
           import json, os, urllib.request, urllib.error
+          from pathlib import Path
 
-          value = os.environ["SJS_DOMAINS_NEW"]
-          repo = os.environ["GH_REPO"]
-          token = os.environ["GH_TOKEN"]
+          report = Path('reports/report-sijishe.json')
+          if not report.exists():
+              print("无 SJS 插件报告,跳过域名写回")
+              raise SystemExit(0)
+          try:
+              d = json.loads(report.read_text(encoding='utf-8'))
+          except (ValueError, OSError):
+              raise SystemExit(0)
+          value = ','.join(d.get('domains') or [])
+          if not value:
+              print("无可用域名,跳过写回")
+              raise SystemExit(0)
+
+          repo = os.environ['GH_REPO']
+          token = os.environ['GH_TOKEN']
           body = json.dumps({"name": "SJS_DOMAINS", "value": value}).encode()
           headers = {
               "Authorization": f"Bearer {token}",
@@ -215,7 +328,6 @@ jobs:
                   print(f"已更新 SJS_DOMAINS: {value}")
           except urllib.error.HTTPError as e:
               if e.code == 404:
-                  # 变量不存在,自动创建
                   try:
                       with urllib.request.urlopen(_req("POST", base)) as resp:
                           print(f"已创建 SJS_DOMAINS: {value}")
@@ -226,22 +338,7 @@ jobs:
                   print(f"::warning::写回 SJS_DOMAINS 失败 HTTP {e.code}: {msg}")
                   if e.code == 403:
                       if "personal access token" in msg:
-                          print("::warning::SJS_GH_TOKEN 权限不足:fine-grained PAT 须勾选 Actions(Read and write) 且仓库访问包含本仓库;或 classic PAT 勾选 repo scope")
+                          print("::warning::SJS_GH_TOKEN 权限不足:fine-grained PAT 须勾选 Actions(Read and write)")
                       elif "integration" in msg:
-                          print("::warning::GITHUB_TOKEN 无法写 variables:请在仓库 Settings → Secrets 配置 SJS_GH_TOKEN(fine-grained PAT 勾选 Actions Read and write)")
-                      else:
-                          print("::warning::请检查 Secret SJS_GH_TOKEN 的 Actions(Read and write) 权限")
+                          print("::warning::GITHUB_TOKEN 无法写 variables:请配置 SJS_GH_TOKEN")
           EOF
-
-      # ===== 模式:send_mail(调试)= 仅用当日缓存结果发送邮件,不执行签到 =====
-      - name: 发送缓存签到结果邮件(调试)
-        if: inputs.mode == 'send_mail'
-        run: python sijishe_api.py send_cached_mail
-
-      # 保存签到结果缓存(供下次 send_mail 调试使用)
-      - name: 保存签到结果缓存
-        if: always() && inputs.mode != 'send_mail'
-        uses: actions/cache/save@v4
-        with:
-          path: sijishe_cache.json
-          key: sign-cache-${{ github.run_id }}

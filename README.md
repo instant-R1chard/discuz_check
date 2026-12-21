@@ -1,50 +1,104 @@
-# Discuz 类论坛每日签到
+# 通用每日签到框架
 
-基于 Discuz! 类论坛的每日签到脚本,通过 **GitHub Actions 定时运行**,实现签到、自动补签、签到信息获取与邮件通知。支持**账号密码登录优先、Cookie 兜底**,并自动探寻可用的镜像分流域名。
+基于 **GitHub Actions** 的通用签到框架:统一处理北京时间日期复核、签到/补签编排、补签卡自动购买、邮件通知与结果缓存;具体站点的签到协议以**插件**形式接入。当前内置 `sijishe`(四季社 / Discuz `k_misign`)与 `heybox`(小黑盒)插件。
 
 ## 功能
 
-- ✅ 每日定时签到(自动选择最快可用域名)
-- ✅ 自动检测断签并补签
-- ✅ 签到信息(连续天数 / 总签到 / 等级 / 奖励)
-- ✅ 邮件通知(签到成功后发送报告)
-- ✅ 账号密码登录(优先),失效时自动用 Cookie 兜底
-- ✅ 分流域名自动探寻(抓取论坛首页提取域名线索,与种子域名合并)
+- ✅ 插件化架构:核心流程与站点实现解耦,新增签到站点只需添加一个插件
+- ✅ 统一 workflow **并行执行插件签到**,单个插件失败不阻塞其他插件
+- ✅ **每个工作流只发一封汇总邮件**,涵盖所有插件结果,不按插件数量分别发信
+- ✅ 按北京时间复核签到日期(自动校准服务器时钟),拒绝跨日复核
+- ✅ 自动检测断签并补签,补签卡不足时可按配置用积分自动购买
+- ✅ 邮件通知含账户名、签到域名、连续签到、累计签到、补签操作、补签卡购买
 
 ## 目录结构
 
 ```
 .
-├── sijishe_sign.py          # 核心脚本(签到/补签/登录/域名探寻/邮件)
-├── sijishe_api.py           # JSON 输出 API(供 GitHub Actions 调用,无交互)
-├── requirements.txt         # 依赖(仅 requests)
-├── .gitignore               # 排除运行时配置与日志
-└── .github/workflows/
-    └── sign.yml             # 定时签到工作流
+├── sign.py                     # 通用 CLI 入口(支持 --plugin <id>)
+├── sign_api.py                 # 通用 JSON API(供 GitHub Actions 调用)
+├── core/                       # 通用框架层(不依赖具体站点)
+│   ├── plugin.py               # SignPlugin 契约与插件注册表
+│   ├── runner.py               # 签到/复核/补签/购买/邮件编排
+│   ├── timeutil.py             # 北京时间、签到页日期提取与跨日校验
+│   ├── notify.py               # 邮件发送与脱敏(+0800 Date 头)
+│   ├── report.py               # 报告字段统一管理
+│   ├── storage.py              # 签到结果缓存
+│   ├── states.py               # 状态常量与最终状态判定
+│   └── utils.py                # Cookie 解析等通用工具
+├── plugins/                    # 签到插件目录
+│   ├── sijishe.py              # SJS(Discuz k_misign)插件
+│   ├── heybox.py               # 小黑盒插件
+│   ├── heybox_client.py        # 小黑盒 API 客户端(网页/App 双模式)
+│   └── heybox_web_signer.py    # 小黑盒 Web 端本地签名
+├── sijishe_sign.py             # SJS 底层实现(网络/CF/登录/域名探寻/补签)
+├── sijishe_api.py              # 旧入口兼容层
+├── requirements.txt            # 依赖(仅 requests)
+└── .github/workflows/sign.yml  # 定时签到工作流
 ```
 
-## 设计说明:配置直接来自 Secrets / Variables
+## 插件选择
 
-脚本原生支持 **环境变量配置模式**:workflow 在 job 级将 Secrets / Variables 直接注入为 `SJS_*` 环境变量,脚本检测到后:
+- **本地单插件运行**:通过环境变量 `SIGN_PLUGIN` 指定(默认 `sijishe`),或 `python sign.py --plugin <id> sign` 临时覆盖
+- **GitHub Actions 并行运行**:通过仓库 Variable `SIGN_PLUGINS` 指定要并行执行的插件 ID(逗号分隔,如 `sijishe,heybox`);未配置时自动运行 `plugins/` 下发现的**全部插件**
 
-- 配置**完全由环境变量构建**(账号、Cookie、SMTP、种子域名),**不读写本地配置文件**
-- 整个签到链路(登录→域名探寻→签到/补签→邮件)在**单次进程内、内存中**完成,不生成 `sijishe_config.json`
-- 日志仅输出到 Actions 控制台,**不写日志文件**
+查看已安装插件:
 
-本地运行时(无 `SJS_*` 环境变量)才回退到原有的本地配置文件模式。
+```bash
+python sign.py plugins
+```
+
+## 新增签到插件
+
+在 `plugins/` 下新建模块(如 `plugins/myforum.py`),继承 `core.SignPlugin` 并导出 `PLUGIN` 实例:
+
+```python
+from core.plugin import SignPlugin
+from core.timeutil import annotate_sign_date
+
+
+class MyForumPlugin(SignPlugin):
+    id = "myforum"
+    name = "我的论坛"
+    env_prefix = "MYFORUM"
+
+    def load_config(self): ...              # 返回 dict(cookie/account/email/domains/...)
+    def discover_domains(self, cfg): ...    # 返回可用域名列表
+    def authenticate(self, cfg, domains): ...  # 返回 dict(cookie_str, auth_source, auth_username, auth_fallback_reason)
+    def get_sign_info(self, domain, cookies):  # 返回标准签到信息(见下)
+        ...
+        return annotate_sign_date(info, html=html)
+    def find_formhash_domain(self, domains, cookies): ...  # (domain, formhash)
+    def do_sign(self, cfg, domains, cookies, domain): ...  # (sign_result, used_domain, cookies)
+    def find_makeup_targets(self, domain, cookies): ...    # [(bid, desc), ...]
+    def do_makeup(self, domain, cookies, formhash, bid): ...  # (ok, msg)
+    # 可选: get_formhash / buy_makeup_card / save_action_state / extract_page_date
+
+
+PLUGIN = MyForumPlugin()
+```
+
+`get_sign_info` 标准字段:`formhash`、`already_signed`、`raw_already_signed`、`page_date`、`beijing_date`、`cross_day`、`date_unverified`、`username`、`continuous_days`、`total_days`、`level`、`reward`。`core.timeutil.annotate_sign_date()` 会按北京时间自动完成日期复核标注。
 
 ## GitHub 仓库配置
 
-所有配置均通过仓库 **Settings → Secrets and variables → Actions** 注入,仓库内不保存任何配置样例。
+所有配置通过仓库 **Settings → Secrets and variables → Actions** 注入,仓库内不保存任何配置样例。
 
-### Secrets(敏感信息)
+### 通用 Variables
+
+| Variable | 说明 |
+|---|---|
+| `SIGN_PLUGINS` | (可选)Actions 并行执行的插件 ID 列表,逗号分隔(如 `sijishe,heybox`);未配置则自动运行全部已安装插件 |
+| `SIGN_SMTP_*` | (可选)通用邮件配置,未设置时回退 `SJS_SMTP_*` |
+
+### `sijishe` 插件 Secrets
 
 | Secret | 说明 |
 |---|---|
 | `SJS_USERNAME` | 论坛账号(主认证) |
 | `SJS_PASSWORD` | 论坛密码 |
-| `SJS_COOKIE` | 备用 Cookie(账号密码登录失败时兜底) |
-| `SJS_GH_TOKEN` | (可选)GitHub PAT,用于将域名列表写回仓库 Variable。二选一:**fine-grained PAT**(Repository access 含本仓库,Permissions → Actions 勾选 **Read and write**)或 **classic PAT**(勾选 `repo` scope) |
+| `SJS_COOKIE` | 备用 Cookie(Cookie 优先,失效时回退账号密码登录) |
+| `SJS_GH_TOKEN` | (可选)GitHub PAT,用于将域名列表写回仓库 Variable |
 | `SJS_SMTP_HOST` | SMTP 服务器(默认 smtp.qq.com) |
 | `SJS_SMTP_PORT` | SMTP 端口(默认 465) |
 | `SJS_SMTP_SSL` | 是否 SSL(true/false) |
@@ -52,67 +106,99 @@
 | `SJS_SMTP_PASSWORD` | SMTP 授权码 |
 | `SJS_SMTP_RECEIVERS` | 收件邮箱(多个用逗号分隔) |
 
-### Variables(非敏感配置)
+### `sijishe` 插件 Variables
 
 | Variable | 说明 |
 |---|---|
-| `SJS_DOMAINS` | **必需**。种子域名列表,逗号分隔,供域名自动探寻合并使用(如 `example.com,example.net`)。脚本**不再内置任何硬编码域名** |
+| `SJS_DOMAINS` | **必需**。种子域名列表,逗号分隔,供域名自动探寻合并使用。脚本不内置任何硬编码域名 |
+| `SJS_AUTO_BUY_MAKEUP_CARD` | 补签卡不足时是否自动用积分购买补签卡(`true`/`false`,默认 `true`) |
+| `SJS_MAX_BUY_MAKEUP_CARDS` | 单次运行最多自动购买补签卡张数(默认 `10`,`0` 表示不购买) |
 
-> `SJS_DOMAINS` 是签到的基础(域名探寻的种子)。未配置时脚本会报错"未配置 SJS_DOMAINS 或所有域名均不可达"。
+### `heybox` 插件配置
 
-### 域名列表的自动更新(写回)
+在 Actions 并行签到中启用小黑盒:把 `heybox` 加入 Variable `SIGN_PLUGINS`(如 `sijishe,heybox`);仅本地单插件运行时用 `SIGN_PLUGIN=heybox`。
 
-每次运行 `sign` 后,工作流会把**本次探寻到的可用域名列表写回仓库 Variable `SJS_DOMAINS`**(通过 GitHub REST API `PATCH /actions/variables/SJS_DOMAINS`),因此:
+| Secret | 说明 |
+|---|---|
+| `HEYBOX_CK` | 小黑盒 Cookie,支持**网页 Cookie**(推荐)与 App Cookie,见下方获取方式 |
+| `SIGN_SMTP_*` 或 `SJS_SMTP_*` | 邮件通知配置(优先读 `SIGN_SMTP_*`,未设置时回退 `SJS_SMTP_*`) |
 
-- 种子域名只需配置一次,后续每次运行都会用最新探寻结果作为下一轮种子
-- 域名被探寻自动维护,**无需手动更新 Variable**(除非初始配置或全部域名失效)
-- **公开仓库中 `GITHUB_TOKEN` 无法写 repository variables**,需配置 Secret `SJS_GH_TOKEN` 写回才能生效;未配置则写回仅告警跳过,**不影响签到**
-- `SJS_GH_TOKEN` 配置要求:
-  - **fine-grained PAT**:Repository access 选择包含本仓库,Permissions → Repository permissions → **Actions: Read and write**(仅 Read 不够)
-  - **classic PAT**:勾选 **`repo`** scope
-  - 若写回仍报 `403 Resource not accessible by personal access token`,即 PAT 权限不足,请按上述要求重新创建
-- 变量不存在时工作流会自动创建;写回失败仅告警,不阻断签到结果
+| Variable | 说明 |
+|---|---|
+| `HEYBOX_MODE` | `auto`(默认,按 Cookie 字段自动识别)/`web`/`app` |
+| `HEYBOX_HKEY_API` | (可选)仅 App 模式使用的 hkey 签名服务地址,默认指向公开服务;可自建 |
 
-### 认证方式说明
+**网页 Cookie(推荐,无需外部签名服务)**:浏览器登录 `www.xiaoheihe.cn`,F12 → Network 中复制任意 `api.xiaoheihe.cn` 请求的 `Cookie`,需含 `pkey` 或 `user_pkey` 与 `x_xhh_tokenid`(可带 `user_heybox_id` 等)。插件用本地 Web 签名算法生成 `hkey`/`_rnd`,不依赖任何第三方服务。
 
-签到报告会明确标注本次使用的认证方式:
+**App Cookie(备用)**:手机抓包登录小黑盒 App 后,进入「我 → 我的任务 → 我的钱包 → 明细」,搜索 `api.xiaoheihe.cn`,复制请求头 `Cookie` 中的 `pkey`、`x_xhh_tokenid` 以及设备字段 `imei`、`device_info`、`os_version`、`dw`、`channel`,拼成 `pkey=xxx;x_xhh_tokenid=xxx;imei=xxx;device_info=xxx;os_version=16;dw=411;channel=heybox_xiaomi;`。此模式需 hkey 签名服务(仅上传 `path/time/imei/heybox_id/os_version`,不上传 `pkey/x_xhh_tokenid`)。`heybox_id` 会自动从 `pkey` 或 Cookie 字段解析。
 
-- **账号密码 (`用户名`)**:账号密码登录成功(优先)
-- **存量 Cookie**:账号密码未配置或登录失败,回退使用 Cookie
+风险提示:
+- 网页接口与 App 接口的签到权限可能随平台调整;若网页模式签到返回 `login`/`failed`,可改用 App Cookie 并设置 `HEYBOX_MODE=app`
+- Cookie 会过期,失效时报错 `relogin`/`无法从 Cookie 解析 heybox_id`,需重新获取更新
+- 小黑盒无补签机制,补签与补签卡购买自动跳过;签到日期优先取接口返回的时间戳换算北京时间,无时间戳时按北京时间当天判定
+- 自动化操作可能触发平台风控,请自行评估账号风险
+
+### 域名列表自动更新(写回)
+
+每次运行 `sign` 后,工作流会把本次探寻到的可用域名列表写回仓库 Variable `SJS_DOMAINS`:
+
+- 种子域名只需配置一次,后续自动用最新探寻结果作为下一轮种子
+- **公开仓库中 `GITHUB_TOKEN` 无法写 repository variables**,需配置 Secret `SJS_GH_TOKEN` 写回才能生效;未配置仅告警跳过,**不影响签到**
+- `SJS_GH_TOKEN` 权限:**fine-grained PAT** 勾选 Actions(Read and write) 且仓库访问包含本仓库;或 **classic PAT** 勾选 `repo` scope
+- 变量不存在时工作流会自动创建;写回失败不阻断签到结果
 
 ## 运行方式
 
 ### GitHub Actions(默认)
 
-工作流 `sign.yml` 已配置:
-
-- **定时**:`cron '0 16 * * *'`(UTC 16:00 = 北京时间每日 00:00)
-- **手动触发**:仓库 Actions 页面 → 选中 workflow → Run workflow
-
-手动运行时可选 **mode** 输入:
+工作流 `sign.yml` 已配置多段定时(北京时间 00:00 / 06:00 / 12:00 / 18:00,互为兜底)及手动触发 `workflow_dispatch`:
 
 | mode | 行为 |
 |---|---|
-| `sign`(默认) | 执行完整签到并发送邮件(账号密码登录 → 域名探寻 → 签到/补签 → 邮件) |
-| `send_mail` | **仅发送邮件(调试)**:读取当日缓存签到结果,邮件内容注明"来自缓存,非本次实时签到",不执行签到 |
-
-### 签到结果缓存
-
-- 每次 `sign` 执行后,当日签到结果(状态/报告/域名)写入缓存 `sijishe_cache.json`(经 workflow cache 持久化)
-- **覆盖规则**:签到成功状态总是覆盖旧缓存;签到失败**不覆盖**当日已有的成功缓存(避免失败结果冲掉当日成功记录)
-- 调试邮件(`send_mail` 模式)使用缓存中的最近一次签到结果
+| `sign`(默认) | 并行执行所有插件并发送**一封汇总邮件** |
+| `send_mail` | (调试)跳过签到,用本次报告产物或当日缓存发送一封汇总邮件 |
 
 每次运行流程:
 
-1. job 级环境变量注入 Secrets / Variables(`SJS_*`)
-2. `python sijishe_api.py sign` — 单次调用完成:账号密码登录(失败回退 Cookie)→ 域名自动探寻 → 签到/补签 → 邮件通知
-3. 输出 JSON(含探寻到的 `domains`)后,工作流将域名列表写回仓库 Variable `SJS_DOMAINS`,供下次运行作为种子
-4. 签到结果写入缓存(供 `send_mail` 调试模式使用)
-5. 全程内存内完成,不生成配置/日志文件;日志直接输出到 Actions 控制台,可在运行详情中查看
+1. `discover` job:发现 `plugins/` 下所有插件,按 `SIGN_PLUGINS` 过滤输出插件矩阵
+2. `sign` job 矩阵并行:每个插件一个独立 job(`fail-fast: false`),单个插件失败**不阻塞其他插件**;各自恢复/保存 `sijishe_cache.json` 缓存并上传 `report-<plugin>.json` 产物
+3. `summary` job:下载所有插件报告,调用 `python sign_api.py send_summary_mail` **发一封汇总邮件**(含各插件账户名、签到域名、连续/累计签到、补签操作、补签卡购买);所有插件均为"当日已成功且无新动作"时跳过发信
+4. `summary` job 集中写回 `docs/sign_records.md` 并 commit(避免并行写冲突),以及将 SJS 插件探寻到的域名写回 `SJS_DOMAINS`
+
+插件执行时由 `SIGN_DISABLE_MAIL=true` 关闭单插件邮件,邮件只由汇总 job 统一发送。
+
+### 本地运行
+
+```bash
+pip install -r requirements.txt
+python sign.py plugins
+python sign.py --plugin sijishe sign
+python sign.py --plugin sijishe info
+```
+
+旧入口 `sijishe_api.py` 仍保留兼容,等价于 `sign_api.py` 指定 `sijishe` 插件。
+
+## 北京时间日期复核
+
+论坛服务器时区可能不是 UTC+8,签到页上的"今日已签"可能对应北京时间的前一天/后一天。复核时会提取"今日"对应的日期并与北京时间当天比对:
+
+- 日期一致 → 采信"今日已签到（复核确认）"
+- 日期不一致 → 判定为**跨日复核**,拒绝采信,改发失败告警并在报告中注明页面日期与北京时间
+- 签到页未标注可识别日期 → 同样不采信,避免误判
+
+复核确认路径同样会执行断签检测与补签。
+
+## 补签卡自动购买(SJS 插件)
+
+补签时若返回"补签卡不足",按配置自动调用道具商城 `operation=buy`(magicid=25)购买补签卡并重试当前补签:
+
+- 默认开启,单次运行最多购买 `SJS_MAX_BUY_MAKEUP_CARDS` 张(默认 `10`);购买后仍失败即停止,不会循环消耗积分
+- 积分不足、库存不足或购买失败时立即停止补签,报告与邮件中写明 `补签卡购买` 结果
+- 如不希望自动消耗积分,将 `SJS_AUTO_BUY_MAKEUP_CARD` 设为 `false`,或 `SJS_MAX_BUY_MAKEUP_CARDS` 设为 `0`
+- 购买会实际消耗论坛积分,请确认账号积分余额与论坛道具商城购买参数兼容
 
 ## 说明与注意事项
 
-- **认证策略**:配置了账号密码时优先登录刷新 Cookie;登录失败或未配置账号时回退使用存量 Cookie。
-- **域名自动探寻**:以种子域名为起点抓取论坛首页,提取镜像域名线索后做延迟探测与论坛特征校验,仅保留可访问的镜像域名;种子域名始终保留。
-- **状态持久化**:GitHub Actions runner 每次运行是全新环境,`last_sign` / `preferred_domain` 缓存每次重建,因此每天签到成功即发送一封邮件;如需跨天去重可自行改用 Actions cache 持久化状态文件。
-- **境外网络**:GitHub runner 位于境外,若论坛对境外 IP 有风控或 Cloudflare 挑战,可能导致登录/签到失败,请在手动触发一次确认可用后再依赖定时任务。
+- **缓存覆盖规则**:签到成功总是覆盖旧缓存;签到失败不覆盖当日已有的成功缓存
+- **状态持久化**:GitHub Actions runner 每次运行是全新环境,`last_sign` / `preferred_domain` 缓存每次重建;每个工作流只发一封汇总邮件,且所有插件当日已成功无新动作时跳过发信
+- **境外网络**:GitHub runner 位于境外,若论坛对境外 IP 有风控或 Cloudflare 挑战,可能导致登录/签到失败,建议先手动触发一次确认可用

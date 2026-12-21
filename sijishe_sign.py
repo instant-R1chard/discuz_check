@@ -12,13 +12,8 @@ from email.mime.text import MIMEText
 
 import requests
 
-# 北京时间时区(UTC+8):GitHub Actions runner 默认 UTC,报告/日志统一使用北京时间
-BEIJING_TZ = timezone(timedelta(hours=8))
-
-
-def beijing_now():
-    """返回当前北京时间(UTC+8)"""
-    return datetime.now(BEIJING_TZ)
+# 通用时间工具统一由 core 提供(此处保留导入以兼容旧调用)
+from core.timeutil import BEIJING_TZ, beijing_now, beijing_today_str, extract_sign_page_date
 
 # ============ 配置 ============
 
@@ -189,43 +184,15 @@ def save_last_sign_state(state: str):
 
 
 def load_sign_cache():
-    """读取当日签到结果缓存(JSON),不存在或损坏返回 None"""
-    if not CACHE_FILE.exists():
-        return None
-    try:
-        with open(CACHE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return None
+    """读取当日签到结果缓存(统一实现见 core.storage)"""
+    from core.storage import load_sign_cache as _impl
+    return _impl()
 
 
 def save_sign_cache(state: str, result: str, report: str, domains=None):
-    """
-    保存当日签到结果缓存(env 模式下同样落盘,供 workflow 缓存/调试邮件使用)
-    覆盖规则:
-      - 成功状态(success)总是覆盖旧缓存
-      - 失败状态(break/failed)不覆盖当日已有的成功缓存(避免失败结果冲掉当日成功记录)
-    """
-    today = str(beijing_now().date())
-    old = load_sign_cache()
-    if state in (SIGN_FINAL_BREAK, SIGN_FINAL_FAILED) and old and old.get("date") == today \
-            and old.get("state") == SIGN_FINAL_SUCCESS:
-        log("签到失败，保留当日已成功的缓存结果", "WARN")
-        return
-    cache = {
-        "date": today,
-        "state": state,
-        "result": result,
-        "report": report,
-        "domains": domains or [],
-        "saved_at": beijing_now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    try:
-        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+    """保存当日签到结果缓存(统一实现见 core.storage)"""
+    from core.storage import save_sign_cache as _impl
+    return _impl(state, result, report, domains, logger=log)
 
 
 def get_preferred_domain():
@@ -311,7 +278,8 @@ def is_env_mode():
 def load_config_from_env():
     """从 GitHub Actions Secrets / Variables 环境变量构建配置(内存,不落盘)"""
     def _env(name, default=""):
-        return os.environ.get(ENV_PREFIX + name, default)
+        # GitHub Actions 未设置 Variable 时会注入空字符串,按默认值处理
+        return os.environ.get(ENV_PREFIX + name, default) or default
 
     return {
         "cookie": _env("COOKIE"),
@@ -328,6 +296,8 @@ def load_config_from_env():
             "receivers": [r.strip() for r in _env("SMTP_RECEIVERS").split(",") if r.strip()],
         },
         "domains": [d.strip() for d in _env("DOMAINS").split(",") if d.strip()],
+        "auto_buy_makeup_card": _env("AUTO_BUY_MAKEUP_CARD", "true").lower() in ("true", "1", "yes"),
+        "max_buy_makeup_cards": max(0, int(_env("MAX_BUY_MAKEUP_CARDS", "10") or 10)),
         "preferred_domain": "",
         "preferred_domain_ts": 0,
         "last_sign": {"state": SIGN_STATE_NONE, "date": ""},
@@ -377,6 +347,12 @@ def ensure_config(cfg):
                 changed = True
     if "domains" not in cfg:
         cfg["domains"] = []
+        changed = True
+    if "auto_buy_makeup_card" not in cfg:
+        cfg["auto_buy_makeup_card"] = True
+        changed = True
+    if "max_buy_makeup_cards" not in cfg:
+        cfg["max_buy_makeup_cards"] = 10
         changed = True
     if "preferred_domain" not in cfg:
         cfg["preferred_domain"] = ""
@@ -543,83 +519,26 @@ def verify_saved_email(cfg):
     return result
 
 
-# ============ 邮件发送 ============
+# ============ 邮件发送(统一由 core.notify 提供) ============
 
 
 def sanitize_report_for_mail(report):
-    """邮件内容脱敏:移除/打码账号、域名、formhash 等敏感信息"""
-    lines = []
-    for line in report.split("\n"):
-        stripped = line.strip()
-        # 整行删除:域名、formhash
-        if stripped.startswith(("域名:", "formhash:")):
-            continue
-        # 认证方式中的账号打码
-        if stripped.startswith("认证方式: 账号密码"):
-            line = "认证方式: 账号密码 (***)"
-        # 认证回退原因等行中的域名打码
-        elif stripped.startswith("认证回退原因:"):
-            line = re.sub(r"[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-z]{2,}", "***", line)
-        lines.append(line)
-    return "\n".join(lines)
+    from core.notify import sanitize_report_for_mail as _impl
+    return _impl(report)
 
 
 def send_mail(cfg, subject, content):
-    """通过 SMTP 发送邮件通知"""
-    mail_cfg = cfg.get("email", {})
-    sender = mail_cfg.get("sender", "")
-    password = mail_cfg.get("password", "")
-    receivers = mail_cfg.get("receivers", [])
-
-    if not sender or not password or not receivers:
-        log("邮件配置不完整，跳过邮件通知", "WARN")
-        return False
-
-    msg = MIMEText(content, "plain", "utf-8")
-    msg["Subject"] = subject
-    msg["From"] = email.utils.formataddr(("Daily Sign", sender))
-    msg["To"] = ", ".join(receivers)
-    msg["Date"] = email.utils.formatdate(localtime=True)
-
-    try:
-        smtp_host = mail_cfg.get("smtp_host", "smtp.qq.com")
-        smtp_port = mail_cfg.get("smtp_port", 465)
-        use_ssl = mail_cfg.get("smtp_ssl", True)
-
-        if use_ssl:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
-                server.login(sender, password)
-                server.sendmail(sender, receivers, msg.as_string())
-        else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-                server.starttls()
-                server.login(sender, password)
-                server.sendmail(sender, receivers, msg.as_string())
-        log(f"邮件通知已发送至 {', '.join(receivers)}", "OK")
-        return True
-    except smtplib.SMTPAuthenticationError:
-        log("邮件发送失败: SMTP 认证失败，请检查授权码", "ERROR")
-        return False
-    except smtplib.SMTPException as e:
-        log(f"邮件发送失败: {e}", "ERROR")
-        return False
-    except OSError as e:
-        log(f"邮件发送失败 (网络): {e}", "ERROR")
-        return False
+    from core.notify import send_mail as _impl
+    return _impl(cfg, subject, content, logger=log)
 
 
 # ============ Cookie 管理 ============
 
 
 def parse_cookie(cookie_str):
-    """解析 Cookie 字符串为字典"""
-    cookies = {}
-    for item in cookie_str.split(";"):
-        item = item.strip()
-        if "=" in item:
-            key, value = item.split("=", 1)
-            cookies[key.strip()] = value.strip()
-    return cookies
+    """解析 Cookie 字符串为字典(统一实现见 core.utils)"""
+    from core.utils import parse_cookie as _impl
+    return _impl(cookie_str)
 
 
 def get_common_headers():
@@ -995,7 +914,16 @@ def get_sign_info(domain, cookies):
     if m:
         info["formhash"] = m.group(1)
 
-    info["already_signed"] = "今日已签" in resp.text
+    # 北京时间日期复核:论坛“今日已签”必须对应北京时间当天才采信,防止跨日误判
+    bj_today = beijing_today_str()
+    page_date = extract_sign_page_date(resp.text)
+    raw_already = "今日已签" in resp.text
+    info["raw_already_signed"] = raw_already
+    info["page_date"] = page_date
+    info["beijing_date"] = bj_today
+    info["cross_day"] = bool(raw_already and page_date and page_date != bj_today)
+    info["date_unverified"] = bool(raw_already and not page_date)
+    info["already_signed"] = bool(raw_already and page_date == bj_today)
 
     m = re.search(r'<a[^>]*title="([^"]+)"[^>]*>\s*<img[^>]*avatar', resp.text)
     if m:
@@ -1084,31 +1012,9 @@ def classify_sign_result(result: str) -> str:
 
 
 def resolve_final_state(sign_result, need_makeup=False, makeup_ok=True):
-    """
-    最终状态判定:以"签到成功 + 连续签到达成"为唯一成功标准。
-    认证方式(账号密码/Cookie 兜底)不影响结果——Cookie 兜底签到成功即 success。
-    返回 (final_state, 结论文案, action_state)
-      final_state : SIGN_FINAL_SUCCESS / SIGN_FINAL_BREAK / SIGN_FINAL_FAILED
-      action_state: SIGN_STATE_SIGNED / SIGN_STATE_ALREADY / SIGN_STATE_FAILED
-    """
-    if "✅ 签到成功" in sign_result:
-        action_state = SIGN_STATE_SIGNED
-    elif "⏭️" in sign_result or "今日已签" in sign_result:
-        action_state = SIGN_STATE_ALREADY
-    else:
-        action_state = SIGN_STATE_FAILED
-
-    if action_state == SIGN_STATE_FAILED:
-        detail = sign_result
-        if detail.startswith("❌ "):  # do_sign 的部分错误信息自带 ❌ 前缀,避免拼接出双重前缀
-            detail = detail[2:]
-        return SIGN_FINAL_FAILED, f"❌ 签到失败：{detail}", action_state
-    if need_makeup and not makeup_ok:
-        return SIGN_FINAL_BREAK, "❌ 断签未补：连续签到受损，请手动补签", action_state
-    if action_state == SIGN_STATE_ALREADY:
-        text = "✅ 已签到（含补签，连续签到正常）" if need_makeup else "✅ 今日已签到"
-        return SIGN_FINAL_SUCCESS, text, action_state
-    return SIGN_FINAL_SUCCESS, "✅ 签到成功" + ("（含补签）" if need_makeup else ""), action_state
+    """最终状态判定(统一实现见 core.states,此处保留导出兼容)"""
+    from core.states import resolve_final_state as _impl
+    return _impl(sign_result, need_makeup, makeup_ok)
 
 
 def summarize_login_failures(errors):
@@ -1246,6 +1152,45 @@ def do_makeup_sign(domain, cookies, formhash, bid):
         return False, "❌ 积分不足，无法购买补签卡"
     else:
         return False, f"补签失败: {resp.text[:200]}"
+
+
+def buy_makeup_card(domain, cookies, formhash):
+    """购买 1 张补签卡(magicid=25),在补签卡不足时由上层按需调用。
+
+    返回 (成功: bool, 消息: str)
+    """
+    url = f"https://{domain}/home.php?mod=magic&action=shop&infloat=yes"
+    data = {
+        "formhash": formhash,
+        "magicid": "25",
+        "operation": "buy",
+        "buysubmit": "yes",
+        "amount": "1",
+    }
+
+    try:
+        resp = _cf_request(
+            "POST", domain, url, cookies=cookies, data=data,
+            headers={
+                **get_common_headers(),
+                "Referer": f"https://{domain}/home.php?mod=magic&action=shop&mid=k_misign:k_misign_bq",
+                "X-Requested-With": "XMLHttpRequest",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+    except requests.RequestException as e:
+        return False, f"购买补签卡请求失败: {e}"
+
+    text = resp.text
+    if any(k in text for k in ("购买成功", "成功购买", "magic_buy_succeed", "已购买")):
+        cost = re.search(r'(?:花费|消耗|扣除|支付)\s*(\d+)\s*(?:积分|金币)', text)
+        detail = f"（消耗 {cost.group(1)} 积分）" if cost else ""
+        return True, f"✅ 自动购买补签卡 1 张{detail}"
+    if any(k in text for k in ("积分不足", "余额不足", "金币不足", "magic_credit_not_enough")):
+        return False, "❌ 积分不足，无法购买补签卡"
+    if any(k in text for k in ("库存不足", "道具不足", "magic_not_enough")):
+        return False, "❌ 补签卡库存不足，无法购买"
+    return False, f"购买补签卡失败: {text[:200]}"
 
 
 def check_makeup_needed(sign_info):
@@ -1536,12 +1481,12 @@ def main():
     report_lines.append(f"每日签到报告")
     report_lines.append(f"时间: {beijing_now().strftime('%Y-%m-%d %H:%M:%S')}")
     if username:
-        report_lines.append(f"用户: {username}")
-    report_lines.append(f"域名: {domain}")
+        report_lines.append(f"账户名: {username}")
+    report_lines.append(f"签到域名: {domain}")
     if sign_info.get("lxdays"):
         report_lines.append(f"连续签到: {sign_info['lxdays']} 天")
     if sign_info.get("lxtdays"):
-        report_lines.append(f"总签到: {sign_info['lxtdays']} 天")
+        report_lines.append(f"累计签到: {sign_info['lxtdays']} 天")
     if sign_info.get("lxlevel"):
         report_lines.append(f"签到等级: Lv.{sign_info['lxlevel']}")
     if sign_info.get("lxreward"):
@@ -1551,6 +1496,9 @@ def main():
     # ---------- 补签循环验证 ----------
     need_makeup, makeup_reason = check_makeup_needed(sign_info)
     makeup_total = 0
+    auto_buy = bool(cfg.get("auto_buy_makeup_card", True))
+    max_buy = max(0, int(cfg.get("max_buy_makeup_cards", 1) or 0))
+    buy_count = 0
     if need_makeup:
         log(f"检测到可能需要补签: {makeup_reason}", "INFO")
 
@@ -1565,7 +1513,7 @@ def main():
             if not need_makeup:
                 if sign_info.get("lxdays"):
                     log(f"连续签到已恢复至 {sign_info['lxdays']} 天，补签完成", "OK")
-                    report_lines.append(f"补签: 成功补签 {makeup_total} 天 ✅")
+                    report_lines.append(f"补签操作: 成功补签 {makeup_total} 天 ✅")
                     report_lines.append(f"连续签到: {sign_info['lxdays']} 天")
                 break
 
@@ -1577,9 +1525,9 @@ def main():
             if not bids:
                 log("未找到可补签的日期，补签结束", "WARN")
                 if makeup_total > 0:
-                    report_lines.append(f"补签: 成功补签 {makeup_total} 天 ✅")
+                    report_lines.append(f"补签操作: 成功补签 {makeup_total} 天 ✅")
                 else:
-                    report_lines.append("补签: 未找到可补签日期")
+                    report_lines.append("补签操作: 未找到可补签日期")
                 break
 
             bid, desc = bids[0]
@@ -1593,20 +1541,42 @@ def main():
                 if new_fh:
                     formhash = new_fh
             else:
-                report_lines.append(f"补签: 第 {round_i} 轮失败 - {msg}")
+                if "补签卡不足" in msg and auto_buy and buy_count < max_buy:
+                    log(f"{msg}，尝试自动购买补签卡...", "INFO")
+                    buy_ok, buy_msg = buy_makeup_card(domain, cookies, formhash)
+                    log(buy_msg, "OK" if buy_ok else "ERROR")
+                    report_lines.append(f"补签卡购买: {buy_msg}")
+                    if buy_ok:
+                        buy_count += 1
+                        new_fh = get_formhash(domain, cookies)
+                        if new_fh:
+                            formhash = new_fh
+                        ok2, msg2 = do_makeup_sign(domain, cookies, formhash, bid)
+                        log(msg2, "OK" if ok2 else "ERROR")
+                        if ok2:
+                            makeup_total += 1
+                            new_fh = get_formhash(domain, cookies)
+                            if new_fh:
+                                formhash = new_fh
+                            continue
+                        report_lines.append(f"补签操作: 第 {round_i} 轮失败 - {msg2}")
+                        break
+                    report_lines.append(f"补签操作: 第 {round_i} 轮失败 - {buy_msg}")
+                    break
+                report_lines.append(f"补签操作: 第 {round_i} 轮失败 - {msg}")
                 if makeup_total > 0:
                     report_lines.insert(-1, f"补签: 成功补签 {makeup_total} 天 ✅")
                 break
         else:
             log(f"达到补签上限 {max_rounds} 轮，停止", "WARN")
             if makeup_total > 0:
-                report_lines.append(f"补签: 成功补签 {makeup_total} 天 ✅")
+                report_lines.append(f"补签操作: 成功补签 {makeup_total} 天 ✅")
 
         sign_info = get_sign_info(domain, cookies)
         if sign_info and sign_info.get("lxdays"):
             report_lines.append(f"连续签到: {sign_info['lxdays']} 天")
         if sign_info and sign_info.get("lxtdays"):
-            report_lines.append(f"总签到: {sign_info['lxtdays']} 天")
+            report_lines.append(f"累计签到: {sign_info['lxtdays']} 天")
     else:
         log(makeup_reason, "INFO")
 
