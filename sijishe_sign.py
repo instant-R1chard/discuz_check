@@ -944,39 +944,9 @@ def get_sign_info(domain, cookies):
     return info
 
 
-def do_sign(domain, cookies, formhash):
-    """执行签到请求，返回结果字符串"""
-    url = (
-        f"https://{domain}{SIGN_API}"
-        f"?id=k_misign:sign"
-        f"&operation=qiandao"
-        f"&formhash={formhash}"
-        f"&format=empty"
-        f"&inajax=1"
-        f"&ajaxtarget="
-    )
-
-    try:
-        resp = _cf_request(
-            "GET", domain, url, cookies=cookies,
-            headers={
-                **get_common_headers(),
-                "Referer": f"https://{domain}/k_misign-sign.html",
-            },
-        )
-    except requests.RequestException as e:
-        return f"签到请求失败: {e}"
-
-    if resp.status_code != 200:
-        if resp.status_code == 403:
-            detail = "（疑似 Cloudflare 拦截）" if any(m in resp.text for m in CF_MARKERS) else ""
-            return f"❌ 签到请求被拦截 (HTTP 403){detail}"
-        return f"签到请求失败: HTTP {resp.status_code}"
-
-    text = resp.text
+def _parse_sign_response(text):
+    """解析 k_misign 签到响应(JSON 或 HTML/CDATA)"""
     stripped = text.strip()
-
-    # k_misign 部分版本签到接口返回 JSON,如 {"code":"denied","signed":false,"message":"请求无效或无签到权限，请刷新后重试"}
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
             payload = json.loads(stripped)
@@ -994,22 +964,67 @@ def do_sign(domain, cookies, formhash):
         except (ValueError, TypeError):
             pass
 
-    if "签到成功" in text:
+    if "签到成功" in text or "获得随机奖励" in text:
         return "✅ 签到成功"
-    elif "今日已签" in text:
+    if "今日已签" in text or "已签到" in text:
         return "⏭️ 今日已签到"
-    elif "请先登录" in text:
+    if "请先登录" in text:
         return "❌ Cookie 已过期，请重新登录"
-    elif "非法字符" in text:
+    if "非法字符" in text:
         return "❌ 请求包含非法字符"
-    else:
-        cdata_match = re.search(r'<!\[CDATA\[(.*?)\]\]>', text, re.DOTALL)
-        if cdata_match:
-            content = cdata_match.group(1).strip()
-            if not content:
-                return "✅ 签到成功"
-            return f"签到结果: {content}"
-        return f"未知响应: {text[:200]}"
+    cdata_match = re.search(r'<!\[CDATA\[(.*?)\]\]>', text, re.DOTALL)
+    if cdata_match:
+        content = cdata_match.group(1).strip()
+        if not content:
+            return "✅ 签到成功"
+        return f"签到结果: {content}"
+    return f"未知响应: {text[:200]}"
+
+
+def do_sign(domain, cookies, formhash):
+    """执行签到请求,依次尝试 plugin.php 与 k_misign-sign.html 两个端点以兼容插件版本。"""
+    urls = [
+        (
+            f"https://{domain}{SIGN_API}"
+            f"?id=k_misign:sign&operation=qiandao&formhash={formhash}"
+            f"&format=empty&inajax=1&ajaxtarget=",
+            f"https://{domain}/k_misign-sign.html",
+        ),
+        (
+            f"https://{domain}{SIGN_PAGE}"
+            f"?operation=qiandao&format=button&formhash={formhash}",
+            f"https://{domain}/k_misign-sign.html",
+        ),
+    ]
+    first_failure = ""
+    for idx, (url, referer) in enumerate(urls):
+        try:
+            resp = _cf_request(
+                "GET", domain, url, cookies=cookies,
+                headers={**get_common_headers(), "Referer": referer},
+            )
+        except requests.RequestException as e:
+            err = f"签到请求失败: {e}"
+            if not first_failure:
+                first_failure = err
+            continue
+        if resp.status_code != 200:
+            if resp.status_code == 403:
+                detail = "（疑似 Cloudflare 拦截）" if any(m in resp.text for m in CF_MARKERS) else ""
+                err = f"❌ 签到请求被拦截 (HTTP 403){detail}"
+            else:
+                err = f"签到请求失败: HTTP {resp.status_code}"
+            if not first_failure:
+                first_failure = err
+            continue
+        result = _parse_sign_response(resp.text)
+        if result.startswith("✅") or result.startswith("⏭️"):
+            return result
+        # 主端点被拒绝/未知响应时,优先尝试备选端点;保留首个明确错误供回退展示
+        if not first_failure or (result.startswith("❌") and "未知响应" in first_failure):
+            first_failure = result
+        log(f"签到端点 {idx + 1} 返回: {result}", "WARN")
+    return first_failure or "❌ 签到失败: 所有签到端点均无有效响应"
 
 
 # ============ 失败分类与最终状态 ============

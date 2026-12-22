@@ -28,6 +28,9 @@ class SignRunner:
         返回 (domain, info, diagnostics)
         """
         diag = []
+        cross_day_domains = []
+        undated_domains = []
+        undated_utc = ""
         for d in domains:
             try:
                 with redirect_stdout(StringIO()):
@@ -37,19 +40,25 @@ class SignRunner:
             if not info:
                 continue
             if info.get("already_signed"):
-                return d, info, diag
+                return d, info, []
             if info.get("cross_day"):
-                diag.append(
-                    f"复核跨日: {d} 签到页显示 {info.get('page_date')} 已签,"
-                    f"与北京时间 {info.get('beijing_date')} 不一致，不采信"
-                )
+                cross_day_domains.append(d)
             elif info.get("date_unverified"):
-                utc_note = f"，服务器 UTC 日期 {info['server_utc_date']}" if info.get("server_utc_date") else ""
-                diag.append(
-                    f"复核未核验: {d} 签到页显示今日已签但未标注日期{utc_note}，"
-                    f"无法确认是否为北京时间 {info.get('beijing_date')} 的签到，不采信"
-                    f"（如确认论坛按北京时间重置，可设 SJS_REVIEW_UNDATED_ACCEPT=true）"
-                )
+                undated_domains.append(d)
+                undated_utc = undated_utc or info.get("server_utc_date") or ""
+
+        today = beijing_today_str()
+        if cross_day_domains:
+            diag.append(
+                f"复核跨日: {', '.join(cross_day_domains)} 签到页日期与北京时间 {today} 不一致，不采信"
+            )
+        if undated_domains:
+            utc_note = f"，服务器 UTC 日期 {undated_utc}" if undated_utc else ""
+            diag.append(
+                f"复核未核验: {len(undated_domains)} 个域名签到页显示今日已签但未标注日期{utc_note}，"
+                f"无法确认是否为北京时间 {today} 的签到，不采信"
+                f"（如确认论坛按北京时间重置，可设 SJS_REVIEW_UNDATED_ACCEPT=true）"
+            )
         return None, None, diag
 
     # ---------- 补签与补签卡自动购买 ----------

@@ -37,6 +37,28 @@ def _smtp_config():
     }
 
 
+def _clean_plugin_report(report, result=""):
+    """剔除汇总邮件中的重复结论、邮件通知状态行、冗余分隔线与连续空行"""
+    lines = str(report or "").strip().splitlines()
+    if lines and result and lines[0].strip() == str(result).strip():
+        lines = lines[1:]
+    cleaned = []
+    for line in lines:
+        s = line.strip()
+        if s.startswith(("邮件通知:", "邮件通知(告警):", "结果:", "formhash:")):
+            continue
+        if s and set(s) == {"-"}:
+            continue
+        if not s and cleaned and not cleaned[-1]:
+            continue
+        cleaned.append(line.rstrip())
+    while cleaned and not cleaned[0]:
+        cleaned.pop(0)
+    while cleaned and not cleaned[-1]:
+        cleaned.pop()
+    return "\n".join(cleaned)
+
+
 def cmd_send_summary_mail(reports_dir=None):
     """汇总所有插件的签到报告,发送一封邮件(而非每个插件各发一封)。"""
     reports_dir = Path(reports_dir or os.environ.get("SIGN_SUMMARY_DIR") or "reports")
@@ -83,14 +105,11 @@ def cmd_send_summary_mail(reports_dir=None):
     for i in items:
         pid = str(i.get("plugin") or "unknown")
         pname = plugin_names.get(pid, pid)
-        icon = "✅" if (i.get("success") or i.get("state") == "success") else "❌"
+        result_text = str(i.get("result") or "")
         lines.append("")
         lines.append("=" * 36)
-        lines.append(f"【{pname} ({pid})】{icon} {i.get('result') or ''}")
-        report = str(i.get("report") or "").strip()
-        # 去掉单插件执行时的"由统一工作流汇总发送"提示行,避免汇总邮件里重复出现
-        report = "\n".join(l for l in report.splitlines() if "邮件通知: 由统一工作流汇总发送" not in l)
-        lines.append(report)
+        lines.append(f"【{pname} ({pid})】{result_text}" if result_text else f"【{pname} ({pid})】")
+        lines.append(_clean_plugin_report(i.get("report"), result_text))
 
     content = "\n".join(lines)
     subject = f"每日签到汇总{'（含失败）' if fail_count else ''} - {beijing_now().strftime('%m/%d')}"
