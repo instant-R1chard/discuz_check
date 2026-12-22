@@ -84,3 +84,5 @@
 | 2026-12-23 01:27 | ✅ 成功 | ✅ 今日已签到（复核确认） | 4 |
 | 2026-12-23 05:07 | ✅ 成功 | [heybox] ✅ 今日已签到（复核确认） | 1 |
 | 2026-12-23 05:07 | ❌ 失败 | [sijishe] ❌ 签到失败：未知响应: {"code":"denied","signed":false,"days":0,"lasted":0,"mdays":0,"rank":0,"reward":0,"credits":{},"message":"请求无效或无签到权限，请刷新后重试"} | 4 |
+| 2026-12-23 05:09 | ✅ 成功 | [heybox] ✅ 当日已签到成功（缓存命中，跳过） | 0 |
+| 2026-12-23 05:09 | ❌ 失败 | [sijishe] ❌ 签到失败：未知响应: {"code":"denied","signed":false,"days":0,"lasted":0,"mdays":0,"rank":0,"reward":0,"credits":{},"message":"请求无效或无签到权限，请刷新后重试"} | 4 |
