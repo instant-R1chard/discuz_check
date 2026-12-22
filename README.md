@@ -113,6 +113,7 @@ PLUGIN = MyForumPlugin()
 | `SJS_DOMAINS` | **必需**。种子域名列表,逗号分隔,供域名自动探寻合并使用。脚本不内置任何硬编码域名 |
 | `SJS_AUTO_BUY_MAKEUP_CARD` | 补签卡不足时是否自动用积分购买补签卡(`true`/`false`,默认 `true`) |
 | `SJS_MAX_BUY_MAKEUP_CARDS` | 单次运行最多自动购买补签卡张数(默认 `10`,`0` 表示不购买) |
+| `SJS_REVIEW_UNDATED_ACCEPT` | (可选)签到页显示"今日已签"但未标注日期时是否采信(`true`/`false`,默认 `false`)。默认严格拒绝以防跨日误判;若确认论坛按北京时间重置签到,可设为 `true` |
 
 ### `heybox` 插件配置
 
@@ -184,7 +185,8 @@ python sign.py --plugin sijishe info
 
 - 日期一致 → 采信"今日已签到（复核确认）"
 - 日期不一致 → 判定为**跨日复核**,拒绝采信,改发失败告警并在报告中注明页面日期与北京时间
-- 签到页未标注可识别日期 → 同样不采信,避免误判
+- 签到页未标注可识别日期 → 默认同样不采信,避免误判;若确认论坛按北京时间重置签到,可设 `SJS_REVIEW_UNDATED_ACCEPT=true` 允许采信无日期的"今日已签"
+- 签到接口返回 JSON `code=denied`(请求无效或无签到权限)→ 归类为登录态失效,自动重新登录刷新 Cookie/formhash 后重试
 
 复核确认路径同样会执行断签检测与补签。
 

@@ -915,15 +915,27 @@ def get_sign_info(domain, cookies):
         info["formhash"] = m.group(1)
 
     # 北京时间日期复核:论坛“今日已签”必须对应北京时间当天才采信,防止跨日误判
+    import email.utils
     bj_today = beijing_today_str()
     page_date = extract_sign_page_date(resp.text)
     raw_already = "今日已签" in resp.text
+    accept_undated = os.environ.get("SJS_REVIEW_UNDATED_ACCEPT", "").strip().lower() in ("1", "true", "yes")
+    server_utc_date = ""
+    date_hdr = resp.headers.get("Date")
+    if date_hdr:
+        try:
+            server_utc_date = email.utils.parsedate_to_datetime(date_hdr).date().isoformat()
+        except (ValueError, TypeError):
+            pass
     info["raw_already_signed"] = raw_already
     info["page_date"] = page_date
     info["beijing_date"] = bj_today
+    info["server_utc_date"] = server_utc_date
     info["cross_day"] = bool(raw_already and page_date and page_date != bj_today)
     info["date_unverified"] = bool(raw_already and not page_date)
-    info["already_signed"] = bool(raw_already and page_date == bj_today)
+    info["already_signed"] = bool(
+        raw_already and (page_date == bj_today or (accept_undated and not page_date))
+    )
 
     m = re.search(r'<a[^>]*title="([^"]+)"[^>]*>\s*<img[^>]*avatar', resp.text)
     if m:
@@ -962,6 +974,25 @@ def do_sign(domain, cookies, formhash):
         return f"签到请求失败: HTTP {resp.status_code}"
 
     text = resp.text
+    stripped = text.strip()
+
+    # k_misign 部分版本签到接口返回 JSON,如 {"code":"denied","signed":false,"message":"请求无效或无签到权限，请刷新后重试"}
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            payload = json.loads(stripped)
+            if isinstance(payload, dict):
+                code = str(payload.get("code") or "")
+                msg = str(payload.get("message") or "")
+                if code == "denied" or "已签" in msg:
+                    if "已签" in msg or payload.get("signed") is True:
+                        return "⏭️ 今日已签到"
+                    return f"❌ 签到被拒绝: {msg or '请求无效或无签到权限，请刷新后重试'}"
+                if code in ("ok", "success") or payload.get("signed") is True:
+                    return "✅ 签到成功"
+                if msg:
+                    return f"❌ 签到失败: {msg}"
+        except (ValueError, TypeError):
+            pass
 
     if "签到成功" in text:
         return "✅ 签到成功"
@@ -1002,6 +1033,9 @@ def classify_sign_result(result: str) -> str:
     if "被拦截" in result or "Cloudflare" in result or "拦截" in result:
         return "blocked"
     if "Cookie 已过期" in result or "请先登录" in result:
+        return "auth"
+    if "签到被拒绝" in result or "无签到权限" in result or "请刷新后重试" in result:
+        # formhash/会话失效导致的 denied,需要重新登录刷新 Cookie 与 formhash
         return "auth"
     if "非法字符" in result:
         return "permanent"

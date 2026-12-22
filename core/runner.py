@@ -44,9 +44,11 @@ class SignRunner:
                     f"与北京时间 {info.get('beijing_date')} 不一致，不采信"
                 )
             elif info.get("date_unverified"):
+                utc_note = f"，服务器 UTC 日期 {info['server_utc_date']}" if info.get("server_utc_date") else ""
                 diag.append(
-                    f"复核未核验: {d} 签到页显示今日已签但未标注日期，"
-                    f"无法按北京时间核验，不采信"
+                    f"复核未核验: {d} 签到页显示今日已签但未标注日期{utc_note}，"
+                    f"无法确认是否为北京时间 {info.get('beijing_date')} 的签到，不采信"
+                    f"（如确认论坛按北京时间重置，可设 SJS_REVIEW_UNDATED_ACCEPT=true）"
                 )
         return None, None, diag
 
