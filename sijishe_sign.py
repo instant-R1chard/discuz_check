@@ -766,6 +766,20 @@ def discuz_login(domain, username, password):
     if resp is None:
         return None, f"登录请求失败: {last_err}"
 
+    # 登录失败提示优先于 auth cookie 检查,及时识别风控限流避免继续重试加重封禁
+    if "密码错误次数过多" in resp.text or "分钟后重新登录" in resp.text:
+        reason = "登录被限流: 密码错误次数过多，请 15 分钟后重试（停止本次登录尝试）"
+        log(reason, "ERROR")
+        return None, reason
+    if "验证码" in resp.text:
+        reason = "登录需要验证码，暂不支持自动登录"
+        log(reason, "ERROR")
+        return None, reason
+    if "密码错误" in resp.text or "用户名不存在" in resp.text:
+        reason = "登录失败: 用户名或密码错误"
+        log(reason, "ERROR")
+        return None, reason
+
     # 登录成功与否：检查 session 中是否出现 auth cookie
     cookies = session.cookies
     auth_cookie = [c for c in cookies if "auth" in c.name.lower()]
@@ -1078,6 +1092,10 @@ def summarize_login_failures(errors):
             label = "超时"
         elif "Cloudflare" in err or "403" in err:
             label = "被拦截(403)"
+        elif "被限流" in err:
+            label = "被限流(密码错误次数过多，请稍后重试)"
+        elif "用户名或密码错误" in err:
+            label = "密码错误"
         elif "验证码" in err:
             label = "需要验证码"
         else:
@@ -1101,6 +1119,9 @@ def login_with_account(cfg, domains):
         if cookie_str:
             return cookie_str, errors
         errors.append((d, err))
+        # 风控限流/验证码时立即止损,不再换域名重复登录(会加重封禁)
+        if err and any(k in err for k in ("被限流", "验证码", "用户名或密码错误")):
+            break
     return None, errors
 
 
@@ -1145,11 +1166,13 @@ def retry_sign(cfg, domains, cookies, domain=None):
             continue
         if cat == "auth":
             log("Cookie 失效,尝试账号密码重新登录后重签", "WARN")
-            new_cookie, _ = login_with_account(cfg, domains)
+            new_cookie, login_errors = login_with_account(cfg, domains)
             if new_cookie:
                 cookies = parse_cookie(new_cookie)
                 formhash = None
                 continue
+            if login_errors and any("被限流" in (e[1] or "") for e in login_errors):
+                return f"❌ 签到失败: {login_errors[-1][1]}", domain, cookies
             return result, domain, cookies
         # blocked / permanent:换域名重签一次,仍失败即放弃(重试无意义)
         if not switched_domain:
