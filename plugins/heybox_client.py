@@ -1,17 +1,22 @@
-"""小黑盒 API 客户端:支持网页 Cookie(本地 Web 签名)与 App Cookie(hkey 服务签名)。
+"""小黑盒 API 客户端:Web 签名 / App hkey 服务 / App 原生签名服务三种模式。
 
-- Web 模式(默认推荐):只需浏览器登录 www.xiaoheihe.cn 后导出的 Cookie,
-  用本地算法生成 hkey/_rnd,无需外部签名服务。
-- App 模式:需 App 请求 Cookie + 设备字段,通过可配置的 hkey 服务签名。
+- Web 模式(默认):只需浏览器登录 www.xiaoheihe.cn 后导出的 Cookie,
+  用本地算法生成 hkey/_rnd,适合只读接口;签到接口可能要求 App 原生签名。
+- App hkey 服务模式:需 App 请求 Cookie + 设备字段,通过可配置的 hkey 服务签名。
+- App 原生签名模式(HEYBOX_NATIVE_SIGNER):对接原生签名器(HTTP 服务或命令行),
+  需 App 抓包参数 imei/device_info/os_version/version/build/security_code/security_version。
 
 参考公开实现 yowiv08/heybox 与 foxlesbiao/xiaoheihe-mcp 的协议字段。
 """
 import re
+import json
 import time
 import random
 import string
 import base64
 import email.utils
+import subprocess
+import shlex
 from urllib.parse import urlencode, unquote
 
 import requests
@@ -31,6 +36,7 @@ PATH_LIST = "/task/list_v2/"
 PATH_SIGN = "/task/sign_v3/sign"
 PATH_STATE_V3 = "/task/sign_v3/get_sign_state"
 PATH_STATE_V4 = "/task/sign_v4/get_sign_state"
+PATH_SIGN_LIST = "/task/sign_list/"
 
 APP_PROFILE = {
     "os_type": "Android",
@@ -49,6 +55,10 @@ WEB_PROFILE = {
 }
 WEB_COOKIE_KEYS = ("x_xhh_tokenid", "pkey", "user_pkey", "user_heybox_id", "heybox_id",
                    "x_xhh_uid", "x_pkey", "x_heybox_id")
+NATIVE_SIGNER_KEYS = (
+    "imei", "device_info", "os_version", "version", "build",
+    "security_code", "security_version",
+)
 
 
 def parse_cookie_map(cookie_str):
@@ -116,10 +126,11 @@ def sync_server_time_from_api(timeout=10):
 
 
 class HeyboxClient:
-    def __init__(self, cookie_str, hkey_api=None, mode="auto", timeout=15):
+    def __init__(self, cookie_str, hkey_api=None, mode="auto", timeout=15, native_signer=None):
         fields = parse_cookie_map(cookie_str)
         self.fields = fields
         self.hkey_api = hkey_api or DEFAULT_HKEY_API
+        self.native_signer = native_signer
         self.timeout = timeout
         self.runtime = {"version": "", "build": ""}
         self.clock_offset = 0
@@ -171,6 +182,67 @@ class HeyboxClient:
             "Accept": "application/json",
         }
 
+    def _request_native_sign(self, path, time_sec):
+        """App 原生签名模式:对接 HTTP 服务或命令行签名器。
+
+        HTTP 服务: GET {native_signer}?path=...&time=...&identity=...&device=...
+                    返回 {"status":"ok","result":{_time,nonce,hkey,_rnd,version,build,...}}
+        命令行:     signer <path> <timestamp> <identity> <device> <os-version> <app-version> <imei> <security-code> <security-version>
+                    stdout 最后一行 JSON {"_time","nonce","hkey","_rnd"}
+        """
+        signer = self.native_signer.strip()
+        identity = self.heybox_id
+        device = self.fields.get("device_info", "")
+        os_version = self.fields.get("os_version", "")
+        app_version = self.fields.get("version", "")
+        imei = self.fields.get("imei", "")
+        security_code = self.fields.get("security_code", "")
+        security_version = self.fields.get("security_version", "")
+
+        if signer.startswith(("http://", "https://")):
+            query = urlencode({
+                "path": path,
+                "time": str(time_sec),
+                "identity": identity,
+                "heybox_id": identity,
+                "device": device,
+                "device_info": device,
+                "os_version": os_version,
+                "version": app_version,
+                "imei": imei,
+                "security_code": security_code,
+                "security_version": security_version,
+            })
+            resp = requests.get(f"{signer}?{query}", timeout=self.timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("status") not in (None, "ok"):
+                raise RuntimeError(f"原生签名服务返回异常: status={payload.get('status')}")
+            result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+        else:
+            missing = [k for k in ("security_code", "security_version", "imei", "device_info", "os_version", "version")
+                       if not self.fields.get(k)]
+            if missing:
+                raise ValueError(f"原生签名器缺少 App 抓包字段: {', '.join(missing)}")
+            command = shlex.split(signer) + [
+                path, str(time_sec), identity, device, os_version, app_version,
+                imei, security_code, security_version,
+            ]
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"原生签名器执行失败: {proc.stderr.strip() or proc.stdout.strip()}")
+            try:
+                result = json.loads(proc.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError) as e:
+                raise RuntimeError("原生签名器输出不是有效 JSON") from e
+
+        for key in ("hkey", "_rnd", "_time", "nonce"):
+            if not result.get(key):
+                raise RuntimeError(f"原生签名器缺少字段 {key}")
+        self.runtime["version"] = result.get("version") or app_version
+        self.runtime["build"] = result.get("build") or self.fields.get("build", "")
+        return result
+
     def _request_hkey(self, path, time_sec):
         """App 模式:向签名服务请求 hkey / _rnd / version / build"""
         query = urlencode({
@@ -212,11 +284,27 @@ class HeyboxClient:
                 **sign_web_request(path, timestamp=self._signed_now()),
             }
         time_sec = self._signed_now()
+        if self.native_signer:
+            hk = self._request_native_sign(path, time_sec)
+            return {
+                "heybox_id": self.heybox_id,
+                "imei": self.fields.get("imei", ""),
+                "device_info": self.fields.get("device_info", ""),
+                "nonce": hk["nonce"],
+                "hkey": hk["hkey"],
+                "_rnd": hk["_rnd"],
+                **APP_PROFILE,
+                "os_version": self.fields.get("os_version", ""),
+                "dw": self.fields.get("dw", "600"),
+                "version": self.runtime["version"],
+                "build": self.runtime["build"],
+                "_time": str(hk["_time"]),
+                **extra_query,
+            }
         hk = self._request_hkey(path, time_sec)
         self.runtime["version"] = hk["version"]
         self.runtime["build"] = hk["build"]
         query = {
-            **extra_query,
             "heybox_id": self.heybox_id,
             "imei": self.fields["imei"],
             "device_info": self.fields["device_info"],
@@ -229,6 +317,7 @@ class HeyboxClient:
             "version": hk["version"],
             "build": hk["build"],
             "_time": str(hk["time"]),
+            **extra_query,
         }
         if self.fields.get("channel"):
             query["channel"] = self.fields["channel"]

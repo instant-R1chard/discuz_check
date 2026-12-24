@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SJS 签到旧入口兼容层。
 
-核心签到流程已迁移至通用框架(sign_api.py + core.SignRunner + plugins/sijishe),
+核心签到流程已迁移至通用框架(entry/sign_api.py + core.SignRunner + plugins/sijishe),
 此处保留旧命令接口,便于既有脚本/定时工作流继续调用。
 """
 import sys
@@ -14,10 +14,10 @@ from contextlib import redirect_stdout
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-SCRIPT_DIR = Path(__file__).parent
-sys.path.insert(0, str(SCRIPT_DIR))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-import sijishe_sign as sjs
+import plugins.sijishe_sign as sjs
 
 
 def cmd_config():
@@ -75,12 +75,12 @@ def cmd_info():
 
 def cmd_sign():
     """核心签到已由通用框架实现,此处转发"""
-    from sign_api import run_command
+    from entry.sign_api import run_command
     return run_command("sign", plugin_id="sijishe")
 
 
 def cmd_send_cached_mail():
-    from sign_api import run_command
+    from entry.sign_api import run_command
     return run_command("send_cached_mail", plugin_id="sijishe")
 
 

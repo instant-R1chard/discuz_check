@@ -6,6 +6,7 @@ import json
 import time
 import smtplib
 import email.utils
+import html as _html
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
@@ -17,8 +18,9 @@ from core.timeutil import BEIJING_TZ, beijing_now, beijing_today_str, extract_si
 
 # ============ 配置 ============
 
-# 配置文件路径（与脚本同目录）
-CONFIG_DIR = Path(__file__).parent
+# 配置文件路径(仓库根目录,与 workflow cache 保持一致)
+ROOT_DIR = Path(__file__).resolve().parent.parent
+CONFIG_DIR = ROOT_DIR
 CONFIG_FILE = CONFIG_DIR / "sijishe_config.json"
 LOG_FILE = CONFIG_DIR / "sijishe_sign.log"
 # 签到结果缓存(当日最近一次结果,供手动调试邮件使用;env 模式下亦落盘以便 workflow 缓存)
@@ -31,7 +33,9 @@ LOG_LEVEL_ICONS = {"DEBUG": "🔍", "INFO": "ℹ️", "OK": "✅", "WARN": "⚠�
 # 签到页面路径
 SIGN_PAGE = "/k_misign-sign.html"
 SIGN_API = "/plugin.php"
-MAGIC_PAGE = "/home.php"
+MISC_API = "/plugin.php?id=k_misign:misc&operation=magics"
+# 服务器响应 Date 与北京时间一致(签到页显示每日 00:00 更新),以北京时间当天作为页面日期
+SIGN_PAGE_DATE_BEIJING = True
 
 # Cloudflare 挑战特征(页面被 CF JS 挑战拦截时含这些标记)
 CF_MARKERS = ("__cf_chl", "challenge-platform", "cf_chl_opt", "__cfRLUnblockHandlers")
@@ -635,6 +639,9 @@ def verify_cookie(domain, cookies):
             return False, f"HTTP {resp.status_code}"
 
         if "formhash" in resp.text or "k_misign" in resp.text:
+            m = re.search(r'<div class="xsj-sign-info">\s*<h2>([^<]+)</h2>', resp.text)
+            if m and m.group(1).strip() != "欢迎来到签到中心":
+                return True, m.group(1).strip()
             m = re.search(r'<a[^>]*title="([^"]+)"[^>]*>\s*<img[^>]*avatar', resp.text)
             if m:
                 return True, m.group(1)
@@ -660,7 +667,6 @@ def discuz_login(domain, username, password):
       成功 → (cookie_str, None)
       失败 → (None, 具体原因字符串)
     """
-    import hashlib
     import html as _html
 
     # 用共享 Session(已预热过 CF 挑战),登录态 cookie 直接落在该 Session
@@ -739,11 +745,14 @@ def discuz_login(domain, username, password):
         "referer": f"https://{domain}/",
         "loginfield": "username",
         "username": username,
-        "password": hashlib.md5(password.encode("utf-8")).hexdigest(),
+        # 新版 Discuz 前端直接提交明文密码,不再做 JS MD5
+        "password": password,
         "questionid": "0",
         "answer": "",
         "cookietime": "2592000",
     }
+    if "&inajax=1" not in post_url:
+        post_url += "&inajax=1"
     resp = None
     last_err = ""
     for attempt in range(2):
@@ -902,11 +911,80 @@ def get_formhash(domain, cookies):
     return None
 
 
+def _extract_sign_page_fields(html):
+    """解析新版 k_misign 签到页 DOM(兼容旧版隐藏字段)。"""
+    fields = {}
+    # 新版:<input name="formhash" value="..."> 或 data-sign-token
+    m = re.search(r'<input\s+[^>]*name="formhash"[^>]*value="([a-zA-Z0-9]+)"', html, re.IGNORECASE)
+    if not m:
+        m = re.search(r'<input\s+[^>]*value="([a-zA-Z0-9]+)"[^>]*name="formhash"', html, re.IGNORECASE)
+    if m:
+        fields["formhash"] = m.group(1)
+
+    # 脸部/卡片中的登录用户名(排除游客占位标题)
+    m = re.search(r'<div class="xsj-sign-info">\s*<h2>([^<]+)</h2>', html)
+    if m and m.group(1).strip() != "欢迎来到签到中心":
+        fields["username"] = m.group(1).strip()
+    else:
+        m = re.search(r'<a[^>]*title="([^"]+)"[^>]*>\s*<img[^>]*avatar', html)
+        if m:
+            fields["username"] = m.group(1)
+
+    for src, dst in (
+        ("data-sign-lasted", "lxdays"),
+        ("data-sign-days", "lxtdays"),
+        ("data-sign-mdays", "lxmdays"),
+        ("data-sign-today", "todayq"),
+        ("data-sign-high", "highestq"),
+    ):
+        m = re.search(rf'{src}[^>]*>([^<]*)</\w+>', html)
+        if m:
+            fields[dst] = m.group(1).strip()
+    m = re.search(r'<progress\b[^>]*data-sign-progress[^>]*value="([^"]+)"', html)
+    if m:
+        fields["lxprogress"] = m.group(1).strip()
+    m = re.search(r'data-sign-level[^>]*>([^<]+)<', html)
+    if m:
+        fields["lxlevel"] = m.group(1).strip()
+    m = re.search(r'data-sign-hint[^>]*>([^<]+)<', html)
+    if m:
+        fields["lxhint"] = m.group(1).strip()
+
+    # 个人已签状态仅取 data-sign-action 区域,避开全站统计中的“今日已签”
+    action_m = re.search(r'<div class="xsj-sign-action"[^>]*data-sign-action[^>]*>(.*?)</div>', html, re.S)
+    fields["personal_action"] = action_m.group(1) if action_m else ""
+    fields["raw_already_signed"] = "今日已签" in fields["personal_action"]
+
+    m = re.search(r'<span[^>]*>([^<]*今日已签[^<]*)</span>', fields["personal_action"])
+    text = m.group(1) if m else fields["personal_action"]
+    rank_m = re.search(r'第\s*(\d+)\s*名', text)
+    if rank_m:
+        fields["rank"] = rank_m.group(1)
+    reward_m = re.search(r'\+\s*(\d+)\s*积分', text)
+    if reward_m:
+        fields["lxreward"] = reward_m.group(1)
+
+    # 新版签到页无日期,但明确标注“每日 00:00 更新”(北京时间),按北京时间当天采信
+    bj_today = beijing_today_str()
+    fields["page_date"] = bj_today if SIGN_PAGE_DATE_BEIJING else extract_sign_page_date(html)
+    fields["beijing_date"] = bj_today
+    accept_undated = os.environ.get("SJS_REVIEW_UNDATED_ACCEPT", "").strip().lower() in ("1", "true", "yes")
+    fields["cross_day"] = bool(
+        fields["raw_already_signed"] and fields["page_date"] and fields["page_date"] != bj_today
+    )
+    fields["date_unverified"] = bool(fields["raw_already_signed"] and not fields["page_date"])
+    fields["already_signed"] = bool(
+        fields["raw_already_signed"]
+        and (fields["page_date"] == bj_today or (accept_undated and not fields["page_date"]))
+    )
+    return fields
+
+
 def get_sign_info(domain, cookies):
     """
     获取签到信息
-    返回 dict: {formhash, qiandaobtnnum, lxdays, lxtdays, lxlevel, lxreward, already_signed}
-    或 None
+    返回 dict: {formhash, already_signed, username, lxdays, lxtdays, lxmdays,
+                lxlevel, lxreward, page_date, beijing_date, ...} 或 None
     """
     url = f"https://{domain}{SIGN_PAGE}"
     try:
@@ -918,48 +996,21 @@ def get_sign_info(domain, cookies):
     if resp.status_code != 200:
         return None
 
-    info = {"formhash": None, "already_signed": False}
-    for field in ["qiandaobtnnum", "lxdays", "lxtdays", "lxlevel", "lxreward"]:
-        m = re.search(f'id="{field}"[^>]*value="([^"]+)"', resp.text)
-        if m:
-            info[field] = m.group(1)
-
-    m = re.search(r'<input\s+[^>]*name="formhash"[^>]*value="([a-zA-Z0-9]+)"', resp.text, re.IGNORECASE)
-    if m:
-        info["formhash"] = m.group(1)
-
-    # 北京时间日期复核:论坛“今日已签”必须对应北京时间当天才采信,防止跨日误判
-    import email.utils
-    bj_today = beijing_today_str()
-    page_date = extract_sign_page_date(resp.text)
-    raw_already = "今日已签" in resp.text
-    accept_undated = os.environ.get("SJS_REVIEW_UNDATED_ACCEPT", "").strip().lower() in ("1", "true", "yes")
-    server_utc_date = ""
+    info = _extract_sign_page_fields(resp.text)
+    info.setdefault("formhash", None)
+    info.setdefault("already_signed", False)
+    info["server_utc_date"] = ""
     date_hdr = resp.headers.get("Date")
     if date_hdr:
         try:
-            server_utc_date = email.utils.parsedate_to_datetime(date_hdr).date().isoformat()
+            info["server_utc_date"] = email.utils.parsedate_to_datetime(date_hdr).date().isoformat()
         except (ValueError, TypeError):
             pass
-    info["raw_already_signed"] = raw_already
-    info["page_date"] = page_date
-    info["beijing_date"] = bj_today
-    info["server_utc_date"] = server_utc_date
-    info["cross_day"] = bool(raw_already and page_date and page_date != bj_today)
-    info["date_unverified"] = bool(raw_already and not page_date)
-    info["already_signed"] = bool(
-        raw_already and (page_date == bj_today or (accept_undated and not page_date))
-    )
-
-    m = re.search(r'<a[^>]*title="([^"]+)"[^>]*>\s*<img[^>]*avatar', resp.text)
-    if m:
-        info["username"] = m.group(1)
-
     return info
 
 
 def _parse_sign_response(text):
-    """解析 k_misign 签到响应(JSON 或 HTML/CDATA)"""
+    """解析 k_misign 签到响应(新版 JSON 或旧版 HTML/CDATA)"""
     stripped = text.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
@@ -967,12 +1018,15 @@ def _parse_sign_response(text):
             if isinstance(payload, dict):
                 code = str(payload.get("code") or "")
                 msg = str(payload.get("message") or "")
-                if code == "denied" or "已签" in msg:
-                    if "已签" in msg or payload.get("signed") is True:
-                        return "⏭️ 今日已签到"
+                signed = payload.get("signed") is True
+                if code == "denied":
                     return f"❌ 签到被拒绝: {msg or '请求无效或无签到权限，请刷新后重试'}"
-                if code in ("ok", "success") or payload.get("signed") is True:
-                    return "✅ 签到成功"
+                if code == "already" or ("已签" in msg and signed):
+                    return "⏭️ 今日已签到"
+                if code == "ok" or (signed and code in ("ok", "success")):
+                    reward = payload.get("reward") or 0
+                    suffix = f" · +{reward} 积分" if reward else ""
+                    return f"✅ 签到成功{suffix}"
                 if msg:
                     return f"❌ 签到失败: {msg}"
         except (ValueError, TypeError):
@@ -996,49 +1050,28 @@ def _parse_sign_response(text):
 
 
 def do_sign(domain, cookies, formhash):
-    """执行签到请求,依次尝试 plugin.php 与 k_misign-sign.html 两个端点以兼容插件版本。"""
-    urls = [
-        (
-            f"https://{domain}{SIGN_API}"
-            f"?id=k_misign:sign&operation=qiandao&formhash={formhash}"
-            f"&format=empty&inajax=1&ajaxtarget=",
-            f"https://{domain}/k_misign-sign.html",
-        ),
-        (
-            f"https://{domain}{SIGN_PAGE}"
-            f"?operation=qiandao&format=button&formhash={formhash}",
-            f"https://{domain}/k_misign-sign.html",
-        ),
-    ]
-    first_failure = ""
-    for idx, (url, referer) in enumerate(urls):
-        try:
-            resp = _cf_request(
-                "GET", domain, url, cookies=cookies,
-                headers={**get_common_headers(), "Referer": referer},
-            )
-        except requests.RequestException as e:
-            err = f"签到请求失败: {e}"
-            if not first_failure:
-                first_failure = err
-            continue
-        if resp.status_code != 200:
-            if resp.status_code == 403:
-                detail = "（疑似 Cloudflare 拦截）" if any(m in resp.text for m in CF_MARKERS) else ""
-                err = f"❌ 签到请求被拦截 (HTTP 403){detail}"
-            else:
-                err = f"签到请求失败: HTTP {resp.status_code}"
-            if not first_failure:
-                first_failure = err
-            continue
-        result = _parse_sign_response(resp.text)
-        if result.startswith("✅") or result.startswith("⏭️"):
-            return result
-        # 主端点被拒绝/未知响应时,优先尝试备选端点;保留首个明确错误供回退展示
-        if not first_failure or (result.startswith("❌") and "未知响应" in first_failure):
-            first_failure = result
-        log(f"签到端点 {idx + 1} 返回: {result}", "WARN")
-    return first_failure or "❌ 签到失败: 所有签到端点均无有效响应"
+    """执行签到请求(新版 POST plugin.php?id=k_misign:sign&operation=qiandao)。"""
+    url = f"https://{domain}{SIGN_API}?id=k_misign:sign&operation=qiandao"
+    referer = f"https://{domain}{SIGN_PAGE}"
+    try:
+        resp = _cf_request(
+            "POST", domain, url, cookies=cookies,
+            data={"formhash": formhash},
+            headers={
+                **get_common_headers(),
+                "Referer": referer,
+                "X-Requested-With": "XMLHttpRequest",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            },
+        )
+    except requests.RequestException as e:
+        return f"签到请求失败: {e}"
+    if resp.status_code == 403:
+        detail = "（疑似 Cloudflare 拦截）" if any(m in resp.text for m in CF_MARKERS) else ""
+        return f"❌ 签到请求被拦截 (HTTP 403){detail}"
+    if resp.status_code != 200:
+        return f"签到请求失败: HTTP {resp.status_code}"
+    return _parse_sign_response(resp.text)
 
 
 # ============ 失败分类与最终状态 ============
@@ -1187,80 +1220,152 @@ def retry_sign(cfg, domains, cookies, domain=None):
     return result, domain, cookies
 
 
+def _ticket_center_html(domain, cookies):
+    """获取新版补签中心 HTML(登录态下包含补签卡表单与最近 30 天漏签列表)。"""
+    url = f"https://{domain}{MISC_API}&format=ticket"
+    try:
+        resp = _cf_request("GET", domain, url, cookies=cookies, headers=get_common_headers())
+    except requests.RequestException as e:
+        log(f"补签中心请求失败 ({domain}): {e}", "ERROR")
+        return None
+    if resp.status_code != 200:
+        log(f"补签中心返回 HTTP {resp.status_code} ({domain})", "WARN")
+        return None
+    text = resp.text.strip()
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict) and isinstance(payload.get("html"), str):
+                return payload["html"]
+        except (ValueError, TypeError):
+            pass
+    return text
+
+
+def _is_ticket_shortage(text):
+    return any(k in text for k in ("道具不足", "补签卡不足", "没有补签卡", "持有 0 张"))
+
+
 def do_makeup_sign(domain, cookies, formhash, bid):
-    """
-    执行补签
-    bid: 补签记录 ID
+    """执行补签(新版 k_misign:misc 补签中心表单)。
+
+    bid: 补签卡片标识(如 data-makeup / act=makeup 表单中的日期或 bid)
     返回 (成功: bool, 消息: str)
     """
-    url = f"https://{domain}{MAGIC_PAGE}?mod=magic&action=mybox&infloat=yes"
-    data = {
-        "formhash": formhash,
-        "handlekey": "",
-        "operation": "use",
-        "magicid": "25",
-        "bid": bid,
-        "usesubmit": "yes",
-    }
+    center_html = _ticket_center_html(domain, cookies)
+    if not center_html:
+        return False, "补签失败: 无法获取补签中心"
+
+    # 优先复用补签中心中与 bid 对应的表单 action 与字段
+    form_m = re.search(
+        rf'<form\b[^>]*data-ticket-form="makeup"[^>]*action="([^"]+)"[^>]*>(.*?)</form>',
+        center_html, re.S | re.IGNORECASE,
+    )
+    if not form_m:
+        form_m = re.search(
+            rf'<form\b[^>]*action="([^"]*bid={re.escape(str(bid))}[^"]*)"[^>]*>(.*?)</form>',
+            center_html, re.S | re.IGNORECASE,
+        )
+    if form_m:
+        action = _html.unescape(form_m.group(1))
+        url = action if action.startswith("http") else f"https://{domain}/{action.lstrip('/')}"
+        data = {}
+        for name, value in re.findall(r'<input\b[^>]*name="([^"]+)"[^>]*value="([^"]*)"', form_m.group(2)):
+            data[name] = _html.unescape(value)
+        data.setdefault("formhash", formhash)
+        data.setdefault("bid", str(bid))
+    else:
+        url = f"https://{domain}{SIGN_API}?id=k_misign:misc&operation=magics&act=makeup"
+        data = {"formhash": formhash, "bid": str(bid)}
 
     try:
         resp = _cf_request(
             "POST", domain, url, cookies=cookies, data=data,
             headers={
                 **get_common_headers(),
-                "Referer": f"https://{domain}/home.php?mod=magic&mid=k_misign:k_misign_bq&bid={bid}",
+                "Referer": f"https://{domain}{MISC_API}",
                 "X-Requested-With": "XMLHttpRequest",
-                "Content-Type": "application/x-www-form-urlencoded",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             },
         )
     except requests.RequestException as e:
         return False, f"补签请求失败: {e}"
 
-    if "操作成功" in resp.text or "成功" in resp.text:
+    text = resp.text.strip()
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            msg = str(payload.get("message") or "")
+            if payload.get("code") == "ok":
+                return True, f"✅ 补签成功{(' (' + msg + ')') if msg else ''}"
+            if _is_ticket_shortage(msg):
+                return False, "❌ 补签卡不足"
+            return False, f"补签失败: {msg or text[:200]}"
+        except (ValueError, TypeError):
+            pass
+    if "操作成功" in text or "补签成功" in text:
         return True, "✅ 补签成功"
-    elif "道具不足" in resp.text or "没有" in resp.text:
+    if _is_ticket_shortage(text):
         return False, "❌ 补签卡不足"
-    elif "积分不足" in resp.text or "余额不足" in resp.text:
+    if "积分不足" in text or "余额不足" in text:
         return False, "❌ 积分不足，无法购买补签卡"
-    else:
-        return False, f"补签失败: {resp.text[:200]}"
+    return False, f"补签失败: {text[:200]}"
 
 
 def buy_makeup_card(domain, cookies, formhash):
-    """购买 1 张补签卡(magicid=25),在补签卡不足时由上层按需调用。
+    """购买 1 张补签卡(新版 k_misign:misc&act=buy,单价 300 车票)。
 
     返回 (成功: bool, 消息: str)
     """
-    url = f"https://{domain}/home.php?mod=magic&action=shop&infloat=yes"
-    data = {
-        "formhash": formhash,
-        "magicid": "25",
-        "operation": "buy",
-        "buysubmit": "yes",
-        "amount": "1",
-    }
+    center_html = _ticket_center_html(domain, cookies)
+    if not center_html:
+        return False, "购买补签卡失败: 无法获取补签中心"
+    form_m = re.search(
+        r'<form\b[^>]*data-ticket-form="buy"[^>]*action="([^"]+)"[^>]*>(.*?)</form>',
+        center_html, re.S | re.IGNORECASE,
+    )
+    if not form_m:
+        return False, "购买补签卡失败: 补签中心未提供购买表单"
+    action = _html.unescape(form_m.group(1))
+    url = action if action.startswith("http") else f"https://{domain}/{action.lstrip('/')}"
+    data = {}
+    for name, value in re.findall(r'<input\b[^>]*name="([^"]+)"[^>]*value="([^"]*)"', form_m.group(2)):
+        data[name] = _html.unescape(value)
+    data.setdefault("formhash", formhash)
+    data["num"] = "1"
 
     try:
         resp = _cf_request(
             "POST", domain, url, cookies=cookies, data=data,
             headers={
                 **get_common_headers(),
-                "Referer": f"https://{domain}/home.php?mod=magic&action=shop&mid=k_misign:k_misign_bq",
+                "Referer": f"https://{domain}{MISC_API}",
                 "X-Requested-With": "XMLHttpRequest",
-                "Content-Type": "application/x-www-form-urlencoded",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             },
         )
     except requests.RequestException as e:
         return False, f"购买补签卡请求失败: {e}"
 
-    text = resp.text
-    if any(k in text for k in ("购买成功", "成功购买", "magic_buy_succeed", "已购买")):
-        cost = re.search(r'(?:花费|消耗|扣除|支付)\s*(\d+)\s*(?:积分|金币)', text)
-        detail = f"（消耗 {cost.group(1)} 积分）" if cost else ""
-        return True, f"✅ 自动购买补签卡 1 张{detail}"
-    if any(k in text for k in ("积分不足", "余额不足", "金币不足", "magic_credit_not_enough")):
+    text = resp.text.strip()
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            msg = str(payload.get("message") or "")
+            if payload.get("code") == "ok":
+                return True, f"✅ 自动购买补签卡 1 张{(' (' + msg + ')') if msg else ''}"
+            if any(k in msg for k in ("积分不足", "余额不足", "车票不足")):
+                return False, "❌ 积分不足，无法购买补签卡"
+            if any(k in msg for k in ("库存不足", "道具不足")):
+                return False, "❌ 补签卡库存不足，无法购买"
+            return False, f"购买补签卡失败: {msg or text[:200]}"
+        except (ValueError, TypeError):
+            pass
+    if any(k in text for k in ("购买成功", "成功购买", "已购买")):
+        return True, "✅ 自动购买补签卡 1 张"
+    if any(k in text for k in ("积分不足", "余额不足", "车票不足")):
         return False, "❌ 积分不足，无法购买补签卡"
-    if any(k in text for k in ("库存不足", "道具不足", "magic_not_enough")):
+    if any(k in text for k in ("库存不足", "道具不足")):
         return False, "❌ 补签卡库存不足，无法购买"
     return False, f"购买补签卡失败: {text[:200]}"
 
@@ -1288,9 +1393,29 @@ def check_makeup_needed(sign_info):
 def find_bid_list(domain, cookies):
     """
     获取可补签的日期列表
-    从签到页 k_misign-sign.html 中提取 bid
+    从新版补签中心提取补签目标(兼容旧版签到页 bid 链接)
     返回 [(bid, 日期描述), ...] 或 None
     """
+    center_html = _ticket_center_html(domain, cookies)
+    if center_html:
+        # 新版:补签中心表单/链接中的 act=makeup 或 data-makeup
+        targets = []
+        for m in re.finditer(
+            r'<form\b[^>]*data-ticket-form="makeup"[^>]*>(.*?)</form>|<a\b[^>]*href="([^"]*act=makeup[^"]*)"[^>]*>(.*?)</a>',
+            center_html, re.S | re.IGNORECASE,
+        ):
+            block = m.group(0)
+            bid_m = re.search(r'(?:bid|day|date)=([0-9-]+)', block)
+            bid = bid_m.group(1) if bid_m else ""
+            desc_m = re.search(r'>([^<>]*\d{1,2}[-月]\d{1,2}[^<>]*)<', block)
+            desc = desc_m.group(1).strip() if desc_m else f"补签 {bid}"
+            targets.append((bid, desc))
+        if targets:
+            log(f"找到 {len(targets)} 个可补签日期 ({domain})", "DEBUG")
+            return targets
+        log(f"补签中心未找到可补签日期 ({domain})", "INFO")
+        return None
+
     url = f"https://{domain}{SIGN_PAGE}"
     try:
         resp = _cf_request("GET", domain, url, cookies=cookies, headers=get_common_headers())
@@ -1302,9 +1427,8 @@ def find_bid_list(domain, cookies):
         log(f"签到页返回 HTTP {resp.status_code} ({domain})", "WARN")
         return None
 
-    # 在签到页中查找补签 bid 列表，常见于含有 bid 参数的链接
+    # 旧版兼容:签到页中含 bid 参数的链接
     bids = re.findall(r'bid=(\d+)(?:[^>]*>([^<]+))?', resp.text)
-    # 过滤掉明显不是补签日期的 bid（例如 formhash 中的数字等）
     valid = [(b, d.strip() if d.strip() else f"bid={b}") for b, d in bids if b.isdigit() and len(b) >= 4]
     if not valid:
         log(f"签到页未找到可补签的日期 ({domain})", "INFO")
@@ -1361,7 +1485,7 @@ def cli_commands():
         return True
 
     log(f"未知参数: {cmd}", "ERROR")
-    log("用法: python sijishe_sign.py [--menu | --update-cookie | --verify-cookie | --delete-cookie | --update-email | --verify-email | --delete-email]", "INFO")
+    log("用法: python -m entry.sijishe_api [--menu | --update-cookie | --verify-cookie | --delete-cookie | --update-email | --verify-email | --delete-email]", "INFO")
     return True
 
 

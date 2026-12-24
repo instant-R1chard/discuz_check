@@ -8,15 +8,18 @@
 - ✅ 统一 workflow **并行执行插件签到**,单个插件失败不阻塞其他插件
 - ✅ **每个工作流只发一封汇总邮件**,涵盖所有插件结果,不按插件数量分别发信
 - ✅ 按北京时间复核签到日期(自动校准服务器时钟),拒绝跨日复核
-- ✅ 自动检测断签并补签,补签卡不足时可按配置用积分自动购买
+- ✅ 自动检测断签并补签,补签卡不足时可按配置用车票自动购买
 - ✅ 邮件通知含账户名、签到域名、连续签到、累计签到、补签操作、补签卡购买
 
 ## 目录结构
 
 ```
 .
-├── sign.py                     # 通用 CLI 入口(支持 --plugin <id>)
-├── sign_api.py                 # 通用 JSON API(供 GitHub Actions 调用)
+├── entry/                      # 入口层(CLI / JSON API / 旧命令兼容)
+│   ├── __init__.py
+│   ├── sign.py                 # 通用 CLI 入口(支持 --plugin <id>)
+│   ├── sign_api.py             # 通用 JSON API(供 GitHub Actions 调用)
+│   └── sijishe_api.py          # SJS 旧命令兼容层
 ├── core/                       # 通用框架层(不依赖具体站点)
 │   ├── plugin.py               # SignPlugin 契约与插件注册表
 │   ├── runner.py               # 签到/复核/补签/购买/邮件编排
@@ -28,24 +31,23 @@
 │   └── utils.py                # Cookie 解析等通用工具
 ├── plugins/                    # 签到插件目录
 │   ├── sijishe.py              # SJS(Discuz k_misign)插件
+│   ├── sijishe_sign.py         # SJS 底层实现(网络/CF/登录/域名探寻/补签)
 │   ├── heybox.py               # 小黑盒插件
-│   ├── heybox_client.py        # 小黑盒 API 客户端(网页/App 双模式)
+│   ├── heybox_client.py        # 小黑盒 API 客户端(网页/App/原生签名)
 │   └── heybox_web_signer.py    # 小黑盒 Web 端本地签名
-├── sijishe_sign.py             # SJS 底层实现(网络/CF/登录/域名探寻/补签)
-├── sijishe_api.py              # 旧入口兼容层
 ├── requirements.txt            # 依赖(仅 requests)
 └── .github/workflows/sign.yml  # 定时签到工作流
 ```
 
 ## 插件选择
 
-- **本地单插件运行**:通过环境变量 `SIGN_PLUGIN` 指定(默认 `sijishe`),或 `python sign.py --plugin <id> sign` 临时覆盖
+- **本地单插件运行**:通过环境变量 `SIGN_PLUGIN` 指定(默认 `sijishe`),或 `python -m entry.sign --plugin <id> sign` 临时覆盖
 - **GitHub Actions 并行运行**:通过仓库 Variable `SIGN_PLUGINS` 指定要并行执行的插件 ID(逗号分隔,如 `sijishe,heybox`);未配置时自动运行 `plugins/` 下发现的**全部插件**
 
 查看已安装插件:
 
 ```bash
-python sign.py plugins
+python -m entry.sign plugins
 ```
 
 ## 新增签到插件
@@ -111,9 +113,9 @@ PLUGIN = MyForumPlugin()
 | Variable | 说明 |
 |---|---|
 | `SJS_DOMAINS` | **必需**。种子域名列表,逗号分隔,供域名自动探寻合并使用。脚本不内置任何硬编码域名 |
-| `SJS_AUTO_BUY_MAKEUP_CARD` | 补签卡不足时是否自动用积分购买补签卡(`true`/`false`,默认 `true`) |
+| `SJS_AUTO_BUY_MAKEUP_CARD` | 补签卡不足时是否自动用车票购买补签卡(`true`/`false`,默认 `true`) |
 | `SJS_MAX_BUY_MAKEUP_CARDS` | 单次运行最多自动购买补签卡张数(默认 `10`,`0` 表示不购买) |
-| `SJS_REVIEW_UNDATED_ACCEPT` | (可选)签到页显示"今日已签"但未标注日期时是否采信(`true`/`false`,默认 `false`)。默认严格拒绝以防跨日误判;若确认论坛按北京时间重置签到,可设为 `true` |
+| `SJS_REVIEW_UNDATED_ACCEPT` | (可选)签到页显示"今日已签"但未标注日期时是否采信(`true`/`false`,默认 `false`)。新版页面按北京时间 00:00 更新并已默认采信;此开关仅用于兼容旧版无日期页面 |
 
 ### `heybox` 插件配置
 
@@ -121,23 +123,28 @@ PLUGIN = MyForumPlugin()
 
 | Secret | 说明 |
 |---|---|
-| `HEYBOX_CK` | 小黑盒 Cookie,支持**网页 Cookie**(推荐)与 App Cookie,见下方获取方式 |
+| `HEYBOX_CK` | 小黑盒 Cookie,支持**网页 Cookie**与 App Cookie,见下方获取方式 |
+| `HEYBOX_IMEI` / `HEYBOX_DEVICE_INFO` / `HEYBOX_OS_VERSION` / `HEYBOX_VERSION` / `HEYBOX_BUILD` | (可选)App 抓包设备参数,也可直接拼入 `HEYBOX_CK` |
+| `HEYBOX_SECURITY_CODE` / `HEYBOX_SECURITY_VERSION` | (可选)App `/account/getui/fix` 返回的安全码,原生签名器必需 |
 | `SIGN_SMTP_*` 或 `SJS_SMTP_*` | 邮件通知配置(优先读 `SIGN_SMTP_*`,未设置时回退 `SJS_SMTP_*`) |
 
 | Variable | 说明 |
 |---|---|
-| `HEYBOX_MODE` | `auto`(默认,按 Cookie 字段自动识别)/`web`/`app` |
-| `HEYBOX_HKEY_API` | (可选)仅 App 模式使用的 hkey 签名服务地址,默认指向公开服务;可自建 |
+| `HEYBOX_MODE` | `auto`(默认,按 Cookie 字段自动识别)/`web`/`app`;签到接口需 App 原生签名 |
+| `HEYBOX_HKEY_API` | (可选)仅 App 模式使用的旧版 hkey 签名服务地址 |
+| `HEYBOX_NATIVE_SIGNER` | (可选)App 原生签名器:HTTP 服务地址或命令行路径,签到接口需要 |
 
-**网页 Cookie(推荐,无需外部签名服务)**:浏览器登录 `www.xiaoheihe.cn`,F12 → Network 中复制任意 `api.xiaoheihe.cn` 请求的 `Cookie`,需含 `pkey` 或 `user_pkey` 与 `x_xhh_tokenid`(可带 `user_heybox_id` 等)。插件用本地 Web 签名算法生成 `hkey`/`_rnd`,不依赖任何第三方服务。
+**网页 Cookie**:浏览器登录 `www.xiaoheihe.cn`,F12 → Network 中复制任意 `api.xiaoheihe.cn` 请求的 `Cookie`,需含 `pkey` 或 `user_pkey` 与 `x_xhh_tokenid`。插件用本地 Web 签名算法生成 `hkey`/`_rnd`,可读任务列表与签到日历,但**签到接口 `/task/sign_v3/sign` 会返回「非法的请求」**,需配置原生签名器。
 
-**App Cookie(备用)**:手机抓包登录小黑盒 App 后,进入「我 → 我的任务 → 我的钱包 → 明细」,搜索 `api.xiaoheihe.cn`,复制请求头 `Cookie` 中的 `pkey`、`x_xhh_tokenid` 以及设备字段 `imei`、`device_info`、`os_version`、`dw`、`channel`,拼成 `pkey=xxx;x_xhh_tokenid=xxx;imei=xxx;device_info=xxx;os_version=16;dw=411;channel=heybox_xiaomi;`。此模式需 hkey 签名服务(仅上传 `path/time/imei/heybox_id/os_version`,不上传 `pkey/x_xhh_tokenid`)。`heybox_id` 会自动从 `pkey` 或 Cookie 字段解析。
+**App 原生签名(签到必需)**:手机抓包登录小黑盒 App 后,从请求 query 与 Cookie 中提取 `pkey`、`x_xhh_tokenid`、`imei`、`device_info`、`os_version`、`dw`、`version`、`build`,并从 `/account/getui/fix` 响应提取 `result.code`(`security_code`)与 `result.version`(`security_version`)。配置 `HEYBOX_MODE=app` 与 `HEYBOX_NATIVE_SIGNER`:
+
+- HTTP 服务:插件 `GET <native_signer>?path=...&time=...&identity=...&device=...&os_version=...&version=...&imei=...&security_code=...&security_version=...`,返回 `{"status":"ok","result":{"_time","nonce","hkey","_rnd","version","build"}}`
+- 命令行:按 `signer <path> <timestamp> <identity> <device> <os-version> <app-version> <imei> <security-code> <security-version>` 调用,stdout 最后一行输出上述 JSON(参考 `foxlesbiao/xiaoheihe-mcp` 的原生签名器接口)
 
 风险提示:
-- 网页接口与 App 接口的签到权限可能随平台调整;若网页模式签到返回 `login`/`failed`,可改用 App Cookie 并设置 `HEYBOX_MODE=app`
+- 网页 Cookie 可通过账号认证,但签到/状态接口要求 App 原生签名;缺少原生签名器时签到会失败并提示配置 `HEYBOX_NATIVE_SIGNER`
 - Cookie 会过期,失效时报错 `relogin`/`无法从 Cookie 解析 heybox_id`,需重新获取更新
-- 小黑盒无补签机制,补签与补签卡购买自动跳过;签到日期优先取接口返回的时间戳换算北京时间,无时间戳时按北京时间当天判定
-- 自动化操作可能触发平台风控,请自行评估账号风险
+- 小黑盒无补签机制,补签与补签卡购买自动跳过;签到日期优先取接口返回的时间戳换算北京时间,无时间戳时按北京时间当天判定，`/task/sign_list/` 日历作为复核依据
 
 ### 域名列表自动更新(写回)
 
@@ -163,7 +170,7 @@ PLUGIN = MyForumPlugin()
 
 1. `discover` job:发现 `plugins/` 下所有插件,按 `SIGN_PLUGINS` 过滤输出插件矩阵
 2. `sign` job 矩阵并行:每个插件一个独立 job(`fail-fast: false`),单个插件失败**不阻塞其他插件**;各自恢复/保存 `sijishe_cache.json` 缓存并上传 `report-<plugin>.json` 产物
-3. `summary` job:下载所有插件报告,调用 `python sign_api.py send_summary_mail` **发一封汇总邮件**(含各插件账户名、签到域名、连续/累计签到、补签操作、补签卡购买);所有插件均为"当日已成功且无新动作"时跳过发信
+3. `summary` job:下载所有插件报告,调用 `python -m entry.sign_api send_summary_mail` **发一封汇总邮件**(含各插件账户名、签到域名、连续/累计签到、补签操作、补签卡购买);所有插件均为"当日已成功且无新动作"时跳过发信
 4. `summary` job 集中写回 `docs/sign_records.md` 并 commit(避免并行写冲突),以及将 SJS 插件探寻到的域名写回 `SJS_DOMAINS`
 
 插件执行时由 `SIGN_DISABLE_MAIL=true` 关闭单插件邮件,邮件只由汇总 job 统一发送。
@@ -172,12 +179,12 @@ PLUGIN = MyForumPlugin()
 
 ```bash
 pip install -r requirements.txt
-python sign.py plugins
-python sign.py --plugin sijishe sign
-python sign.py --plugin sijishe info
+python -m entry.sign plugins
+python -m entry.sign --plugin sijishe sign
+python -m entry.sign --plugin sijishe info
 ```
 
-旧入口 `sijishe_api.py` 仍保留兼容,等价于 `sign_api.py` 指定 `sijishe` 插件。
+旧入口 `entry/sijishe_api.py` 仍保留兼容,等价于 `entry/sign_api.py` 指定 `sijishe` 插件。
 
 ## 北京时间日期复核
 
@@ -185,19 +192,19 @@ python sign.py --plugin sijishe info
 
 - 日期一致 → 采信"今日已签到（复核确认）"
 - 日期不一致 → 判定为**跨日复核**,拒绝采信,改发失败告警并在报告中注明页面日期与北京时间
-- 签到页未标注可识别日期 → 默认同样不采信,避免误判;若确认论坛按北京时间重置签到,可设 `SJS_REVIEW_UNDATED_ACCEPT=true` 允许采信无日期的"今日已签"
+- 签到页未标注可识别日期 → 默认同样不采信,避免误判;若确认论坛按北京时间重置签到,可设 `SJS_REVIEW_UNDATED_ACCEPT=true` 允许采信无日期的"今日已签"。新版 SJS 签到页标注"每日 00:00 更新"且个人已签状态在 `[data-sign-action]` 内,已按北京时间当天采信,并区分全站统计"今日已签"人数
 - 签到接口返回 JSON `code=denied`(请求无效或无签到权限)→ 归类为登录态失效,自动重新登录刷新 Cookie/formhash 后重试
 
 复核确认路径同样会执行断签检测与补签。
 
 ## 补签卡自动购买(SJS 插件)
 
-补签时若返回"补签卡不足",按配置自动调用道具商城 `operation=buy`(magicid=25)购买补签卡并重试当前补签:
+补签时若补签卡不足,按配置自动调用新版补签中心 `plugin.php?id=k_misign:misc&operation=magics&act=buy` 购买补签卡并重试当前补签:
 
-- 默认开启,单次运行最多购买 `SJS_MAX_BUY_MAKEUP_CARDS` 张(默认 `10`);购买后仍失败即停止,不会循环消耗积分
-- 积分不足、库存不足或购买失败时立即停止补签,报告与邮件中写明 `补签卡购买` 结果
-- 如不希望自动消耗积分,将 `SJS_AUTO_BUY_MAKEUP_CARD` 设为 `false`,或 `SJS_MAX_BUY_MAKEUP_CARDS` 设为 `0`
-- 购买会实际消耗论坛积分,请确认账号积分余额与论坛道具商城购买参数兼容
+- 默认开启,单次运行最多购买 `SJS_MAX_BUY_MAKEUP_CARDS` 张(默认 `10`);购买后仍失败即停止,不会循环消耗车票
+- 车票不足、库存不足或购买失败时立即停止补签,报告与邮件中写明 `补签卡购买` 结果
+- 如不希望自动消耗车票,将 `SJS_AUTO_BUY_MAKEUP_CARD` 设为 `false`,或 `SJS_MAX_BUY_MAKEUP_CARDS` 设为 `0`
+- 购买会实际消耗论坛车票(当前单价 300 车票/张),请确认账号余额与补签中心表单参数兼容
 
 ## 说明与注意事项
 

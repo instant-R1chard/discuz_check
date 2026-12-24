@@ -1,12 +1,12 @@
 """四季社(Discuz k_misign)签到插件。
 
-底层网络/登录/域名探寻/补签实现复用 sijishe_sign.py,本模块负责将其适配为
+底层网络/登录/域名探寻/补签实现复用 plugins/sijishe_sign.py,本模块负责将其适配为
 core.SignPlugin 契约,使 SJS 签到成为通用签到框架的一个插件。
 """
 from io import StringIO
 from contextlib import redirect_stdout
 
-import sijishe_sign as sjs
+import plugins.sijishe_sign as sjs
 from core.plugin import SignPlugin
 
 
@@ -76,8 +76,11 @@ class SijishePlugin(SignPlugin):
         info = dict(raw)
         info["continuous_days"] = raw.get("lxdays")
         info["total_days"] = raw.get("lxtdays")
+        info["month_days"] = raw.get("lxmdays")
         info["level"] = raw.get("lxlevel")
         info["reward"] = raw.get("lxreward")
+        info["rank"] = raw.get("rank")
+        info["today_count"] = raw.get("todayq")
         return info
 
     def find_formhash_domain(self, domains, cookies):

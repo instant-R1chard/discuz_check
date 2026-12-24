@@ -1,7 +1,7 @@
 """通用签到报告字段管理,保证所有路径(成功/复核/早退)邮件字段完整。"""
 from core.timeutil import beijing_now, beijing_today_str
 
-REPORT_KEYS = ("账户名", "签到域名", "连续签到", "累计签到", "补签操作", "补签卡购买")
+REPORT_KEYS = ("账户名", "签到域名", "连续签到", "累计签到", "本月签到", "补签操作", "补签卡购买")
 
 
 def set_report_field(report_lines, key, value):
@@ -32,6 +32,7 @@ def build_report_header(cfg, domain="", sign_info=None, username=""):
     set_report_field(lines, "签到域名", domain or "未确定")
     set_report_field(lines, "连续签到", _days_text(sign_info, "continuous_days", "lxdays"))
     set_report_field(lines, "累计签到", _days_text(sign_info, "total_days", "lxtdays"))
+    set_report_field(lines, "本月签到", _days_text(sign_info, "month_days", "lxmdays"))
     set_report_field(lines, "补签操作", "未执行")
     set_report_field(lines, "补签卡购买", "未购买")
     return lines
@@ -68,9 +69,17 @@ def apply_sign_info_to_report(report_lines, sign_info, domain=""):
     total = _days_text(sign_info, "total_days", "lxtdays")
     if total != "未获取":
         set_report_field(report_lines, "累计签到", total)
+    month = _days_text(sign_info, "month_days", "lxmdays")
+    if month != "未获取":
+        set_report_field(report_lines, "本月签到", month)
     level = sign_info.get("level") or sign_info.get("lxlevel")
     if level:
-        set_report_field(report_lines, "签到等级", f"Lv.{level}")
+        level_text = level if str(level).startswith(("Lv.", "称号")) else f"Lv.{level}"
+        set_report_field(report_lines, "签到等级", level_text)
     reward = sign_info.get("reward") or sign_info.get("lxreward")
     if reward:
-        set_report_field(report_lines, "签到奖励", reward)
+        reward_text = str(reward) if "积分" in str(reward) else f"{reward} 积分"
+        set_report_field(report_lines, "签到奖励", reward_text)
+    rank = sign_info.get("rank")
+    if rank and str(rank) != "0":
+        set_report_field(report_lines, "今日排名", f"第 {rank} 名")

@@ -96,6 +96,12 @@ class SignRunner:
         makeup_total = 0
         failed_msg = ""
         for round_i in range(1, 31):
+            bids = []
+            with redirect_stdout(StringIO()):
+                bids = self.plugin.find_makeup_targets(domain, cookies)
+            if not bids:
+                failed_msg = "未找到可补签日期"
+                break
             info = _refresh()
             if not info:
                 failed_msg = "无法获取签到信息"
@@ -107,11 +113,6 @@ class SignRunner:
             if not formhash:
                 with redirect_stdout(StringIO()):
                     formhash = self.plugin.get_formhash(domain, cookies)
-            with redirect_stdout(StringIO()):
-                bids = self.plugin.find_makeup_targets(domain, cookies)
-            if not bids:
-                failed_msg = "未找到可补签日期"
-                break
             bid, desc = bids[0]
             report_lines.append(f"第 {round_i} 轮补签: {desc} (bid={bid})")
             with redirect_stdout(StringIO()):

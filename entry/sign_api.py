@@ -12,8 +12,8 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-SCRIPT_DIR = Path(__file__).parent
-sys.path.insert(0, str(SCRIPT_DIR))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from core.plugin import get_plugin, load_plugins
 from core.runner import SignRunner
@@ -162,7 +162,7 @@ def run_command(command, args=None, plugin_id=None):
 
     # 旧版辅助命令(config/info/verify/login/domains/email 等)由 SJS 插件兼容提供
     if plugin.id == "sijishe":
-        import sijishe_api as legacy
+        import entry.sijishe_api as legacy
         fn = getattr(legacy, "cmd_" + command, None)
         if fn:
             return fn(*(args or []))

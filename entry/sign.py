@@ -2,16 +2,17 @@
 """通用签到本地命令行入口。
 
 用法:
-  python sign.py [--plugin <id>] <command> [args...]
-  python sign.py plugins
+  python -m entry.sign [--plugin <id>] <command> [args...]
+  python -m entry.sign plugins
 """
 import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-from sign_api import run_command
+from entry.sign_api import run_command
 
 
 def main(argv=None):

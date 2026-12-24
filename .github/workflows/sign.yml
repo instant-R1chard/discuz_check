@@ -50,6 +50,14 @@ env:
   HEYBOX_CK: ${{ secrets.HEYBOX_CK }}
   HEYBOX_MODE: ${{ vars.HEYBOX_MODE }}
   HEYBOX_HKEY_API: ${{ vars.HEYBOX_HKEY_API }}
+  HEYBOX_NATIVE_SIGNER: ${{ secrets.HEYBOX_NATIVE_SIGNER || vars.HEYBOX_NATIVE_SIGNER }}
+  HEYBOX_IMEI: ${{ secrets.HEYBOX_IMEI }}
+  HEYBOX_DEVICE_INFO: ${{ secrets.HEYBOX_DEVICE_INFO }}
+  HEYBOX_OS_VERSION: ${{ secrets.HEYBOX_OS_VERSION }}
+  HEYBOX_VERSION: ${{ secrets.HEYBOX_VERSION }}
+  HEYBOX_BUILD: ${{ secrets.HEYBOX_BUILD }}
+  HEYBOX_SECURITY_CODE: ${{ secrets.HEYBOX_SECURITY_CODE }}
+  HEYBOX_SECURITY_VERSION: ${{ secrets.HEYBOX_SECURITY_VERSION }}
 
 jobs:
   # 动态发现 plugins/ 下所有插件,可用 SIGN_PLUGINS Variable 过滤
@@ -152,7 +160,7 @@ jobs:
           mkdir -p reports
           # 插件签到失败时吞掉退出码,保证报告产物与汇总邮件正常产出;
           # 本 job 末尾再显式失败,仅影响自身,不阻塞其他 matrix job
-          python sign_api.py sign > /tmp/sign_result.json || true
+          python -m entry.sign_api sign > /tmp/sign_result.json || true
           python - <<'EOF'
           import json, os, sys
           pid = os.environ['SIGN_PLUGIN']
@@ -230,7 +238,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: 发送汇总邮件(每个工作流一封)
-        run: python sign_api.py send_summary_mail
+        run: python -m entry.sign_api send_summary_mail
 
       - name: 写回签到活动记录到仓库
         run: |
