@@ -284,6 +284,8 @@ class SignRunner:
         auth_username = auth.get("auth_username", "")
         auth_fallback_reason = auth.get("auth_fallback_reason", "")
         if not cookie_str:
+            if auth_fallback_reason:
+                report_lines.append(f"认证回退原因: {auth_fallback_reason}")
             return self._finish_sign(
                 cfg, report_lines, domains, SIGN_FINAL_FAILED,
                 "❌ 签到失败：无可用 Cookie 且账号密码登录失败",

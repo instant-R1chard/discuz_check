@@ -15,6 +15,7 @@ import requests
 
 # 通用时间工具统一由 core 提供(此处保留导入以兼容旧调用)
 from core.timeutil import BEIJING_TZ, beijing_now, beijing_today_str, extract_sign_page_date
+import plugins.sijishe_cf as sjs_cf
 
 # ============ 配置 ============
 
@@ -546,11 +547,9 @@ def parse_cookie(cookie_str):
 
 
 def get_common_headers():
-    """返回通用的请求头"""
+    """返回通用的请求头(UA 与 CF 挑战通过的浏览器保持一致)"""
     return {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                      "AppleWebKit/537.36 (KHTML, like Gecko) "
-                      "Chrome/125.0.0.0 Safari/537.36",
+        "User-Agent": sjs_cf.get_active_user_agent() or sjs_cf.DEFAULT_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
@@ -591,13 +590,23 @@ def get_domain_session(domain, cookies=None):
 
 
 def _warmup_cf(domain, session):
-    """在同一 Session 内访问签到页,遇 403 则重访一次消化 CF cookie 挑战"""
+    """预热签到页:403 时用 Playwright 过 CF Managed Challenge 并注入 Cookie/UA"""
     url = f"https://{domain}{SIGN_PAGE}"
+    solved_here = False
     for attempt in range(2):
         try:
             resp = session.get(url, timeout=15)
             if resp.status_code == 403 and any(m in resp.text.lower() for m in CF_MARKERS):
-                log(f"CF cookie 挑战 ({domain}),同 Session 重访", "DEBUG")
+                if solved_here:
+                    return resp
+                solved_here = True
+                log(f"CF 挑战 ({domain})，启动 Playwright 求解", "DEBUG")
+                ok, err = sjs_cf.solve_for_session(
+                    domain, session, force=not sjs_cf.get_solved(domain), logger=log,
+                )
+                if not ok:
+                    log(err, "WARN")
+                    return resp
                 continue
             return resp
         except requests.RequestException:
@@ -606,18 +615,30 @@ def _warmup_cf(domain, session):
 
 
 def _cf_request(method, domain, url, cookies=None, **kwargs):
-    """经域名共享 Session 发请求;403 且疑似 CF 挑战时在 Session 内重试一次。
+    """经域名共享 Session 发请求;403 且疑似 CF 挑战时求解后重访一次。
 
     返回 requests.Response(失败时返回最后一次响应或抛出的异常由调用方处理)。
     """
     session = get_domain_session(domain, cookies)
+    req_timeout = kwargs.pop("timeout", 15)
+    cf_retried = False
     for attempt in range(2):
         try:
-            resp = session.request(method, url, timeout=15, **kwargs)
+            resp = session.request(method, url, timeout=req_timeout, **kwargs)
             if resp.status_code == 403 and any(m in resp.text.lower() for m in CF_MARKERS):
-                log(f"请求遇 CF 挑战 ({domain}),重访: {url[:80]}", "DEBUG")
-                # 强制预热以消化挑战,再用同一 Session 重发
-                _warmup_cf(domain, session)
+                if cf_retried:
+                    return resp
+                cf_retried = True
+                log(f"请求遇 CF 挑战 ({domain}),Playwright 求解后重访: {url[:80]}", "DEBUG")
+                ok, err = sjs_cf.solve_for_session(domain, session, force=True, logger=log)
+                if not ok:
+                    log(err, "WARN")
+                    return resp
+                # cf_clearance 绑定 UA:同步显式传入的 headers,避免用旧 UA 重访
+                ua = sjs_cf.get_active_user_agent()
+                if ua and isinstance(kwargs.get("headers"), dict):
+                    kwargs["headers"] = dict(kwargs["headers"])
+                    kwargs["headers"]["User-Agent"] = ua
                 continue
             return resp
         except requests.RequestException:
@@ -687,7 +708,7 @@ def discuz_login(domain, username, password):
         resp = None
         for attempt in range(2):
             try:
-                resp = session.get(url, timeout=15)
+                resp = _cf_request("GET", domain, url)
                 break
             except requests.RequestException as e:
                 log(f"登录页请求失败 ({url}) 第{attempt + 1}次: {e}", "ERROR")
@@ -775,6 +796,25 @@ def discuz_login(domain, username, password):
     if resp is None:
         return None, f"登录请求失败: {last_err}"
 
+    # 登录 POST 若遇 CF 挑战(请求未到达论坛),求解后重发一次
+    if resp.status_code == 403 and any(m in resp.text for m in CF_MARKERS):
+        ok, err = sjs_cf.solve_for_session(domain, session, force=True, logger=log)
+        if not ok:
+            log(err, "WARN")
+        else:
+            try:
+                resp = session.post(
+                    post_url, data=data, timeout=15,
+                    headers={
+                        **get_common_headers(),
+                        "Referer": used_url,
+                        "X-Requested-With": "XMLHttpRequest",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+            except requests.RequestException as e:
+                return None, f"登录请求失败: {e}"
+
     # 登录失败提示优先于 auth cookie 检查,及时识别风控限流避免继续重试加重封禁
     if "密码错误次数过多" in resp.text or "分钟后重新登录" in resp.text:
         reason = "登录被限流: 密码错误次数过多，请 15 分钟后重试（停止本次登录尝试）"
@@ -817,9 +857,10 @@ def test_latency(domain, timeout=5):
     url = f"https://{domain}/"
     start = time.time()
     try:
-        resp = requests.get(
-            url, timeout=timeout, allow_redirects=False,
+        resp = _cf_request(
+            "GET", domain, url,
             headers={"User-Agent": get_common_headers()["User-Agent"]},
+            allow_redirects=False, timeout=timeout,
         )
         elapsed = (time.time() - start) * 1000
         return int(elapsed), resp.status_code

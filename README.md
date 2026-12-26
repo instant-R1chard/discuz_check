@@ -32,10 +32,11 @@
 ├── plugins/                    # 签到插件目录
 │   ├── sijishe.py              # SJS(Discuz k_misign)插件
 │   ├── sijishe_sign.py         # SJS 底层实现(网络/CF/登录/域名探寻/补签)
+│   ├── sijishe_cf.py           # SJS Cloudflare Managed Challenge 求解器(Playwright)
 │   ├── heybox.py               # 小黑盒插件
 │   ├── heybox_client.py        # 小黑盒 API 客户端(网页/App/原生签名)
 │   └── heybox_web_signer.py    # 小黑盒 Web 端本地签名
-├── requirements.txt            # 依赖(仅 requests)
+├── requirements.txt            # 依赖(requests、playwright)
 └── .github/workflows/sign.yml  # 定时签到工作流
 ```
 
@@ -179,6 +180,7 @@ PLUGIN = MyForumPlugin()
 
 ```bash
 pip install -r requirements.txt
+python -m playwright install chromium   # SJS 过 Cloudflare 挑战所需(或复用本机 Chrome)
 python -m entry.sign plugins
 python -m entry.sign --plugin sijishe sign
 python -m entry.sign --plugin sijishe info
@@ -210,4 +212,4 @@ python -m entry.sign --plugin sijishe info
 
 - **缓存覆盖规则**:签到成功总是覆盖旧缓存;签到失败不覆盖当日已有的成功缓存
 - **状态持久化**:GitHub Actions runner 每次运行是全新环境,`last_sign` / `preferred_domain` 缓存每次重建;每个工作流只发一封汇总邮件,且所有插件当日已成功无新动作时跳过发信
-- **境外网络**:GitHub runner 位于境外,若论坛对境外 IP 有风控或 Cloudflare 挑战,可能导致登录/签到失败,建议先手动触发一次确认可用
+- **境外网络与 Cloudflare Managed Challenge**:GitHub runner 位于境外,若论坛对境外 IP 触发 CF 挑战,工作流会在同一 runner 内用 Playwright Chromium 打开签到页完成 JS 挑战,提取 `cf_clearance` 及浏览器 UA 后注入 requests 会话(UA 与出口 IP 必须一致,否则挑战不生效)。`cf_clearance` 有有效期(进程内缓存 25 分钟),失效时自动重新求解;挑战持续不通过时需在 Actions 中手动查看失败日志或更换镜像域名 `SJS_DOMAINS`

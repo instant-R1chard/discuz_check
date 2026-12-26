@@ -53,12 +53,16 @@ class SijishePlugin(SignPlugin):
                         cfg["cookie"] = new_cookie  # env 模式不落盘,仅内存
                         auth_username = account["username"]
                         auth_source = f"账号密码 ({account['username']})"
-                    elif login_errors:
-                        auth_fallback_reason = cookie_hint + "账号密码登录失败: " + sjs.summarize_login_failures(login_errors)
                     else:
-                        auth_fallback_reason = cookie_hint + "账号密码登录失败: 无可用域名"
+                        # 存量 Cookie 已判定失效且重新登录也失败:清空失效 Cookie,
+                        # 避免后续拿它继续找 formhash 而误报"Cookie 可能已失效"
+                        cookie_str = ""
+                        if login_errors:
+                            auth_fallback_reason = cookie_hint + "账号密码登录失败: " + sjs.summarize_login_failures(login_errors)
+                        else:
+                            auth_fallback_reason = cookie_hint + "账号密码登录失败: 无可用域名"
                 elif cookie_str:
-                    auth_source = "存量 Cookie（可能已失效）"
+                    cookie_str = ""
                     auth_fallback_reason = cookie_hint + "未配置账号密码，无法兜底登录"
 
         return {
