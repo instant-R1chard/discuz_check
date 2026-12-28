@@ -1,0 +1,104 @@
+name: Patchright probe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Patchright and Xvfb
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install patchright
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      - name: Install Chrome
+        run: |
+          patchright install chrome || true
+          patchright install chromium || true
+
+      - name: Probe SJS domains
+        run: |
+          xvfb-run -a --server-args="-screen 0 1280x800x24" python - <<'PY'
+          import json, os, tempfile, time
+          from patchright.sync_api import sync_playwright
+
+          domains = ["sjs66.net", "sjsdd.com", "sjsdd.net", "xsijishe.net"]
+          profile = tempfile.mkdtemp(prefix="patchright-probe-")
+          results = []
+
+          with sync_playwright() as p:
+              launch_kwargs = {
+                  "user_data_dir": profile,
+                  "headless": False,
+                  "no_viewport": True,
+                  "locale": "zh-CN",
+                  "ignore_https_errors": True,
+              }
+              try:
+                  ctx = p.chromium.launch_persistent_context(channel="chrome", **launch_kwargs)
+              except Exception:
+                  ctx = p.chromium.launch_persistent_context(**launch_kwargs)
+              page = ctx.pages[0] if ctx.pages else ctx.new_page()
+              for domain in domains:
+                  row = {"domain": domain}
+                  try:
+                      page.goto(f"https://{domain}/k_misign-sign.html", wait_until="domcontentloaded", timeout=30000)
+                      deadline = time.time() + 50
+                      clicked = False
+                      last = {}
+                      while time.time() < deadline:
+                          page.wait_for_timeout(1000)
+                          cookies = {c["name"]: c["value"] for c in ctx.cookies()}
+                          title = page.title()
+                          html = page.content()
+                          frames = [f for f in page.frames if "challenges.cloudflare.com" in f.url]
+                          last = {
+                              "title": title,
+                              "has_cf_clearance": "cf_clearance" in cookies,
+                              "cookies": sorted(cookies),
+                              "formhash": 'name="formhash"' in html,
+                              "challenge": any(x in html.lower() for x in ("just a moment", "challenge-platform", "__cf_chl", "cf_chl_opt", "请稍候")),
+                              "challenge_frames": len(frames),
+                          }
+                          if frames and not clicked:
+                              try:
+                                  box = frames[0].locator("body").bounding_box()
+                                  if box and box.get("width", 0) >= 100:
+                                      x = box["x"] + 28
+                                      y = box["y"] + 32
+                                      page.mouse.move(x - 120, y + 12, steps=18)
+                                      page.mouse.move(x, y, steps=12)
+                                      page.mouse.down()
+                                      page.wait_for_timeout(120)
+                                      page.mouse.up()
+                                      clicked = True
+                              except Exception:
+                                  pass
+                          if last["formhash"] and not last["challenge"]:
+                              break
+                      row.update(last)
+                      if row.get("cf_clearance") is None:
+                          row["cf_clearance"] = row.get("has_cf_clearance", False)
+                  except Exception as e:
+                      row["error"] = f"{type(e).__name__}: {str(e)[:220]}"
+                  results.append(row)
+                  print(json.dumps(row, ensure_ascii=False), flush=True)
+              ctx.close()
+          open("/tmp/patchright_probe.json", "w", encoding="utf-8").write(json.dumps(results, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload probe result
+        uses: actions/upload-artifact@v4
+        with:
+          name: patchright-probe
+          path: /tmp/patchright_probe.json
+          if-no-files-found: warn
