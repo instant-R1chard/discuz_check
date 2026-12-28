@@ -1,0 +1,63 @@
+name: curl-cffi probe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install curl_cffi
+        run: pip install curl_cffi
+
+      - name: Probe SJS domains
+        run: |
+          mkdir -p /tmp
+          python - <<'PY' | tee /tmp/probe.txt
+          import json
+          from curl_cffi import requests
+
+          domains = ["sjs66.net", "sjsdd.com", "sjsdd.net", "xsijishe.net"]
+          output = []
+          for domain in domains:
+              try:
+                  s = requests.Session(impersonate="chrome136")
+                  r = s.get(f"https://{domain}/k_misign-sign.html", timeout=20)
+                  row = {
+                      "domain": domain,
+                      "first_status": r.status_code,
+                      "first_cf_mitigated": r.headers.get("cf-mitigated"),
+                      "first_len": len(r.content),
+                      "first_cookies": sorted(s.cookies.keys()),
+                      "first_formhash": 'name="formhash"' in r.text,
+                      "first_title": (r.text.split("<title>", 1)[1].split("</title>", 1)[0].strip() if "<title>" in r.text else ""),
+                  }
+                  if r.status_code == 403:
+                      r2 = s.get(f"https://{domain}/k_misign-sign.html", timeout=20)
+                      row.update({
+                          "retry_status": r2.status_code,
+                          "retry_cf_mitigated": r2.headers.get("cf-mitigated"),
+                          "retry_len": len(r2.content),
+                          "retry_cookies": sorted(s.cookies.keys()),
+                          "retry_formhash": 'name="formhash"' in r2.text,
+                          "retry_title": (r2.text.split("<title>", 1)[1].split("</title>", 1)[0].strip() if "<title>" in r2.text else ""),
+                      })
+              except Exception as e:
+                  row = {"domain": domain, "error": f"{type(e).__name__}: {str(e)[:180]}"}
+              output.append(row)
+              print(json.dumps(row, ensure_ascii=False), flush=True)
+          open("/tmp/results.json", "w", encoding="utf-8").write(json.dumps(output, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload probe result
+        uses: actions/upload-artifact@v4
+        with:
+          name: curl-cffi-probe
+          path: /tmp/results.json
+          if-no-files-found: warn
