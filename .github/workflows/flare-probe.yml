@@ -1,0 +1,70 @@
+name: FlareSolverr probe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      flaresolverr:
+        image: ghcr.io/flaresolverr/flaresolverr:latest
+        ports:
+          - 8191:8191
+        options: >-
+          --shm-size=2g
+          --health-cmd "curl -fsS http://localhost:8191/ || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - name: Probe SJS domains
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.error, urllib.request
+          domains = ["sjs66.net", "sjsdd.com", "sjsdd.net", "xsijishe.net"]
+          results = []
+          for domain in domains:
+              payload = json.dumps({
+                  "cmd": "request.get",
+                  "url": f"https://{domain}/k_misign-sign.html",
+                  "maxTimeout": 60000,
+              }).encode()
+              req = urllib.request.Request(
+                  "http://localhost:8191/v1",
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=90) as r:
+                      data = json.load(r)
+                  solution = data.get("solution") or {}
+                  page = solution.get("response") or ""
+                  results.append({
+                      "domain": domain,
+                      "status": data.get("status"),
+                      "message": data.get("message"),
+                      "solution_status": solution.get("status"),
+                      "url": solution.get("url"),
+                      "cookies": sorted((c.get("name") or "") for c in solution.get("cookies") or []),
+                      "cf_clearance": any((c.get("name") or "") == "cf_clearance" for c in solution.get("cookies") or []),
+                      "user_agent": solution.get("userAgent"),
+                      "formhash": 'name="formhash"' in page,
+                      "k_misign": 'k_misign' in page,
+                      "challenge": any(x in page.lower() for x in ("just a moment", "challenge-platform", "__cf_chl", "cf_chl_opt")),
+                  })
+              except Exception as e:
+                  results.append({"domain": domain, "error": f"{type(e).__name__}: {str(e)[:240]}"})
+              print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+              time.sleep(2)
+          open("/tmp/flare_probe.json", "w", encoding="utf-8").write(json.dumps(results, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Upload probe result
+        uses: actions/upload-artifact@v4
+        with:
+          name: flare-probe
+          path: /tmp/flare_probe.json
+          if-no-files-found: warn
